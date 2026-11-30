@@ -12,7 +12,6 @@ import {
   ATTESTED_ORIGINS,
   CHIPOTLE_ATTESTATION_POLICY,
   BASE_PUBLIC_RPC_URLS,
-  DEFAULT_LIT_API_URL,
   LitConnection,
   type AttestationReportV2,
 } from "../sdk/src/index.ts";
@@ -34,6 +33,8 @@ import { json } from "./harness.ts";
 //   app:    keccak256(purpose + ":" + hex(signer_pubkey_sec1))
 //   signer: keccak256("chipotle-attestation-v2:" || nonce || keccak256(quote))
 // each a 65-byte r || s || v signature.
+// The Intel TDX hostname these fixtures were captured from; no longer the default.
+const LEGACY_LIT_API_URL = "https://api.chipotle.litprotocol.com";
 const DIR = "tests/fixtures/attestation/";
 const read = (name: string) => readFileSync(DIR + name, "utf8");
 const attestation = JSON.parse(read("attestation.json"));
@@ -616,12 +617,12 @@ async function withBuiltInPolicy<T>(
   policy: typeof TEST_POLICY,
   fn: () => Promise<T>,
 ) {
-  const original = ATTESTED_ORIGINS[DEFAULT_LIT_API_URL];
-  ATTESTED_ORIGINS[DEFAULT_LIT_API_URL] = policy;
+  const original = ATTESTED_ORIGINS[LEGACY_LIT_API_URL];
+  ATTESTED_ORIGINS[LEGACY_LIT_API_URL] = policy;
   try {
     return await fn();
   } finally {
-    ATTESTED_ORIGINS[DEFAULT_LIT_API_URL] = original;
+    ATTESTED_ORIGINS[LEGACY_LIT_API_URL] = original;
   }
 }
 
@@ -640,17 +641,17 @@ test("verifyLitEndpoint needs no configuration and only knows built-in origins",
   );
   // With no options at all the default origin runs v2 under the built-in
   // policy, including the pinned KMS root: the fake RPC's test root fails.
-  let served = serve(DEFAULT_LIT_API_URL);
+  let served = serve(LEGACY_LIT_API_URL);
   try {
     await rejectsWith(
-      verifyLitEndpoint(),
+      verifyLitEndpoint(LEGACY_LIT_API_URL),
       "KMS_MISMATCH",
       /pinned in this SDK/,
       "built-in policy pins the KMS root",
     );
     assert.ok(
       served.calls.some((u) =>
-        u.startsWith(`${DEFAULT_LIT_API_URL}/attestation/v2?nonce=`),
+        u.startsWith(`${LEGACY_LIT_API_URL}/attestation/v2?nonce=`),
       ),
     );
   } finally {
@@ -659,26 +660,28 @@ test("verifyLitEndpoint needs no configuration and only knows built-in origins",
   // The rest of the default path, with the test KMS. The fixture PCK chain is
   // valid on today's clock, so the default origin verifies end to end.
   await withBuiltInPolicy(TEST_POLICY, async () => {
-    served = serve(DEFAULT_LIT_API_URL);
+    served = serve(LEGACY_LIT_API_URL);
     try {
-      const report = (await verifyLitEndpoint()) as AttestationReportV2;
-      assert.equal(report.origin, DEFAULT_LIT_API_URL);
+      const report = (await verifyLitEndpoint(
+        LEGACY_LIT_API_URL,
+      )) as AttestationReportV2;
+      assert.equal(report.origin, LEGACY_LIT_API_URL);
       assert.equal(report.bootBinding, "kms-certified");
       // Source builds run the browser TLS stub; the Node build binds TLS.
       assert.equal(report.channel, "not-bound");
       // A fully qualified name ("host.") is the same origin, not an unknown one.
-      const dotted = await verifyLitEndpoint(`${DEFAULT_LIT_API_URL}./x`);
-      assert.equal(dotted.origin, DEFAULT_LIT_API_URL);
+      const dotted = await verifyLitEndpoint(`${LEGACY_LIT_API_URL}./x`);
+      assert.equal(dotted.origin, LEGACY_LIT_API_URL);
       assert.ok(!served.calls.some((u) => u.includes(".com./")));
     } finally {
       served.restore();
     }
     // An operator RPC replaces the public rotation without changing the checks.
     const pinned = "https://rpc.example/base";
-    served = serve(DEFAULT_LIT_API_URL);
+    served = serve(LEGACY_LIT_API_URL);
     try {
       const report = await verifyLitEndpoint(
-        `${DEFAULT_LIT_API_URL}/some/path`,
+        `${LEGACY_LIT_API_URL}/some/path`,
         { rpcUrl: pinned },
       );
       assert.ok(
@@ -698,11 +701,13 @@ test("upgrading changes nothing: SDK connections keep the v1 checks for every or
   // Keychain, Owner, the CLI and MCP attest through LitConnection, which stays
   // exactly as released: v1 against /attestation, the origin as given and the
   // global fetch. v2 runs only where an application calls verifyLitEndpoint().
-  const served = serve(DEFAULT_LIT_API_URL);
+  const served = serve(LEGACY_LIT_API_URL);
   try {
-    const report = (await new LitConnection().attest()) as any;
+    const report = (await new LitConnection(
+      LEGACY_LIT_API_URL,
+    ).attest()) as any;
     assert.equal(report.version, undefined);
-    assert.equal(report.origin, DEFAULT_LIT_API_URL);
+    assert.equal(report.origin, LEGACY_LIT_API_URL);
     // A policy passed for the built-in origin (the CLI/MCP RPC override
     // builds one) is verified with v1 as well.
     for (const policy of [
@@ -713,17 +718,17 @@ test("upgrading changes nothing: SDK connections keep the v1 checks for every or
         fallbackRpcUrls: [],
       },
     ]) {
-      const lit = new LitConnection(DEFAULT_LIT_API_URL, 5000, "k", policy);
+      const lit = new LitConnection(LEGACY_LIT_API_URL, 5000, "k", policy);
       assert.equal(((await lit.attest()) as any).version, undefined);
     }
-    assert.ok(served.calls.includes(`${DEFAULT_LIT_API_URL}/attestation`));
+    assert.ok(served.calls.includes(`${LEGACY_LIT_API_URL}/attestation`));
     assert.ok(!served.calls.some((u) => u.includes("/attestation/v2")));
   } finally {
     served.restore();
   }
   // Equivalent trailing-dot names cannot skip the built-in policy.
-  const dotted = new LitConnection(`${DEFAULT_LIT_API_URL}.`);
-  assert.equal(dotted.url, DEFAULT_LIT_API_URL);
+  const dotted = new LitConnection(`${LEGACY_LIT_API_URL}.`);
+  assert.equal(dotted.url, LEGACY_LIT_API_URL);
   assert.equal(dotted.attestationPolicy, CHIPOTLE_ATTESTATION_POLICY);
   // An origin an application registers at runtime is verified with v1 too.
   ATTESTED_ORIGINS[ORIGIN] = CHIPOTLE_ATTESTATION_POLICY;

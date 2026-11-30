@@ -77,7 +77,7 @@ export async function sessionAlive(session: StoredSession): Promise<boolean> {
   }
 }
 export const LIT_URL =
-  import.meta.env.VITE_LIT_API_URL || "https://api.chipotle.litprotocol.com";
+  import.meta.env.VITE_LIT_API_URL || "https://api2.chipotle.litprotocol.com";
 export function authorityFor(owner: Owner, network: string): Authority {
   return { v: 2, network, registry: window.location.origin, owner };
 }

@@ -28,10 +28,9 @@ async fn stripe_test_mode_subscription_lifecycle() -> Result<()> {
     );
     let cfg = Config {
         database_url: database.clone(),
-        trusted_proxy_ips: vec![],
         peer_limit_multiplier: 1,
         public_base_url: "http://localhost:55441".into(),
-        lit_api_url: "https://api.chipotle.litprotocol.com".into(),
+        lit_api_url: "https://api2.chipotle.litprotocol.com".into(),
         lit_execution_key: "unused".into(),
         chipotle_master_key: "unused".into(),
         usage_key_encryption_key: [0; 32],

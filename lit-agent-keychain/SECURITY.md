@@ -110,12 +110,12 @@ peer budget rows; existing budget expiry cleanup applies. JSON bodies retain the
 service's 256 KiB cap. At most 100 vaults can be named, and a response carries at
 most 1,000 active, verified grants: more is rejected rather than truncated.
 
-"Peer" is the TCP peer unless the deployment names its ingress in
-`TRUSTED_PROXY_IPS` (exact addresses or CIDR blocks), in which case the single
-`X-Real-IP` value that ingress supplies is used. Behind an ingress that is not
-named, every client shares the proxy's bucket, so per-peer limits act as
-service-wide limits; `PEER_LIMIT_MULTIPLIER` scales them for that case. Headers are
-never trusted from a peer that is not listed. Responses are `no-store`;
+"Peer" is the client address the hosting edge supplies in a single `X-Real-IP`
+header, or the TCP peer when that header is absent or malformed. The service
+must only be reachable through an edge that overwrites this header: exposed
+directly, a caller could choose its own rate-limit bucket. Per-peer limits are
+abuse controls, not an authorization boundary. `PEER_LIMIT_MULTIPLIER` scales
+them. Responses are `no-store`;
 agents must not log billing bootstrap responses. Discovery has the same documented
 operator-rollback trust as policy lookup. Revocation applies on the next request,
 not already received plaintext or already-authorized in-flight operations.

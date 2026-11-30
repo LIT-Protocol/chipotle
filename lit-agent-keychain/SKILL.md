@@ -32,7 +32,7 @@ input)` runs the connected service inside Lit. `await list()` shows current
    **Retry remaining approvals** resumes the rest. No export is necessary.
    `KEYCHAIN_SERVICE_URL` selects a different service (default keychain.litprotocol.com).
    The trusted Lit origin is configured independently (`KEYCHAIN_LIT_API_URL`, default
-   api.chipotle.litprotocol.com), never taken from discovery. Duplicate names across
+   api2.chipotle.litprotocol.com), never taken from discovery. Duplicate names across
    vaults are ambiguous: pass the qualified ID instead, never guess which vault.
 4. For a tool that needs the raw value in its environment, prefer
    `npx @lit-protocol/keychain@2.4.1 run identity.json -- <command>` over `get`. It

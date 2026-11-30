@@ -13,14 +13,13 @@ needs the release owner's approval of the plan.
 
 ## Client addresses and rate limits
 
-Per-client rate limits use the TCP peer unless `TRUSTED_PROXY_IPS` names the
-ingress (exact addresses or CIDR blocks), in which case the `X-Real-IP` value
-that ingress supplies is used. Name only an ingress whose addresses are verified
-and which overwrites caller-supplied `X-Real-IP`. `PEER_LIMIT_MULTIPLIER` (an
-integer, default 1) scales the per-peer limits. Add both variables to the IaC
-environment with `preserve()` when they are first set.
+Per-client rate limits use the client address Railway's edge supplies in the
+`X-Real-IP` header, falling back to the TCP peer. Keep the service reachable
+only through that edge. `PEER_LIMIT_MULTIPLIER` (an integer, default 1) scales
+the per-client limits; add it to the IaC environment with `preserve()` if it is
+set.
 
-The service reads `LIT_API_URL` (default `https://api.chipotle.litprotocol.com`).
+The service reads `LIT_API_URL` (default `https://api2.chipotle.litprotocol.com`).
 
 References: https://docs.railway.com/infrastructure-as-code and
 https://docs.railway.com/networking/public-networking/specs-and-limits.

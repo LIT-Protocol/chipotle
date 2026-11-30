@@ -6,7 +6,7 @@ WORKDIR /build/lit-agent-keychain
 COPY lit-agent-keychain/package*.json ./
 RUN npm ci
 COPY lit-agent-keychain/ ./
-ARG VITE_LIT_API_URL=https://api.chipotle.litprotocol.com
+ARG VITE_LIT_API_URL=https://api2.chipotle.litprotocol.com
 ARG VITE_WALLETCONNECT_PROJECT_ID
 ENV VITE_LIT_API_URL=$VITE_LIT_API_URL
 ENV VITE_WALLETCONNECT_PROJECT_ID=$VITE_WALLETCONNECT_PROJECT_ID

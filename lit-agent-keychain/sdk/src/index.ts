@@ -128,7 +128,12 @@ export type {
   Grant,
   Credentials,
 };
-export const DEFAULT_LIT_API_URL = "https://api.chipotle.litprotocol.com";
+/**
+ * The hosted Lit endpoint (AMD SEV-SNP). The earlier Intel TDX hostname,
+ * `https://api.chipotle.litprotocol.com`, stays verifiable until it retires on
+ * December 31, 2026, and runs the same network with the same keys.
+ */
+export const DEFAULT_LIT_API_URL = "https://api2.chipotle.litprotocol.com";
 export const DEFAULT_KEYCHAIN_SERVICE_URL = "https://keychain.litprotocol.com";
 /**
  * The action catalog compiled into this client: every release id an owner can

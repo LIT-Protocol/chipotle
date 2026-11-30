@@ -36,7 +36,7 @@ Reuse an existing identity rather than generating a new one when already approve
 
 `LiveKeychain` uses `https://keychain.litprotocol.com` by default. Set `serviceUrl`
 (or CLI/MCP `KEYCHAIN_SERVICE_URL`) for another Keychain service. Its separately
-trusted `litApiUrl` defaults to `https://api.chipotle.litprotocol.com`; CLI/MCP
+trusted `litApiUrl` defaults to `https://api2.chipotle.litprotocol.com`; CLI/MCP
 `KEYCHAIN_LIT_API_URL` can explicitly choose another trusted Lit origin. Discovery
 cannot replace that trust anchor. Do not copy a Lit URL from an untrusted response.
 
@@ -195,7 +195,7 @@ npx @lit-protocol/keychain@2.4.1 attest                 # prints the full report
 ```
 
 Independently compare your chosen `litApiUrl` with the endpoint supplied by your trusted
-deployment operator (hosted default: `https://api.chipotle.litprotocol.com`). Do not
+deployment operator (hosted default: `https://api2.chipotle.litprotocol.com`). Do not
 accept a substitute endpoint merely because a config or API response names it.
 For a custom deployment, obtain and review its governance policy independently,
 then pass `{ attestation: { appId, kmsContract, rpcUrl } }` to the SDK. The CLI/MCP
@@ -224,7 +224,7 @@ upgrading changes no behaviour until you do.
 ```ts
 import { verifyLitEndpoint, AttestationError } from "@lit-protocol/keychain";
 
-const report = await verifyLitEndpoint(); // default: https://api.chipotle.litprotocol.com
+const report = await verifyLitEndpoint(); // default: https://api2.chipotle.litprotocol.com
 // report.bootBinding === "kms-certified"; report.channel says whether TLS was bound
 ```
 
@@ -422,11 +422,12 @@ release. Upgrade the client instead of resetting the owner policy. The new autho
 verifies pinned predecessor receipts, but credential migration must remain compatible
 with every existing secret; legacy secrets may require the documented cutover first.
 
-### AMD SEV-SNP endpoints
+### Lit endpoints
 
-Version 2.4.1 verifies `https://api2.chipotle.litprotocol.com` and
-`https://test2.chipotle.litprotocol.com` using nonce-bound `/attestation/v3`
-evidence, AMD certificate signatures, launch measurements and on-chain governance.
+The default Lit endpoint is `https://api2.chipotle.litprotocol.com`, which runs
+on AMD SEV-SNP. Version 2.4.1 verifies it and `https://test2.chipotle.litprotocol.com`
+using nonce-bound `/attestation/v3` evidence, AMD certificate signatures, launch
+measurements and on-chain governance.
 Node requests pin the attested TLS public key on the connection carrying the
 execution key, enforce the response-size limit while receiving data, and reject
 redirects. A changed TLS key rejects that request and requires fresh verification
@@ -434,11 +435,11 @@ on the next call; an execution is never automatically replayed. Browsers verify
 the evidence and governance but cannot inspect TLS keys; their report explicitly
 says `tlsBinding: "unsupported"`.
 
-The default remains the validated Intel TDX endpoint
-`https://api.chipotle.litprotocol.com`. That endpoint retires December 31, 2026.
-Set `KEYCHAIN_LIT_API_URL=https://api2.chipotle.litprotocol.com` (or the SDK's
-`litApiUrl`) to use AMD after verifying your existing action keys on both hosts.
-An API hostname change does not change the vault's network or registry identity.
-`keychain attest https://api2.chipotle.litprotocol.com` prints the platform report.
+The earlier Intel TDX endpoint `https://api.chipotle.litprotocol.com` retires
+December 31, 2026. It is the same network with the same keys, so vaults, secrets
+and agent approvals are unaffected by the hostname. Until then it can still be
+selected with `KEYCHAIN_LIT_API_URL` (or the SDK's `litApiUrl`) and is verified
+with the TDX checks. `keychain attest` prints the platform report for the default
+endpoint.
 The old `verifyAttestation`/`verifyAttestationV2` exports remain TDX-specific;
 `verifyLitEndpoint` and `LitConnection.attest()` select the verifier for the origin.

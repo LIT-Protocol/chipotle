@@ -11,7 +11,7 @@ import {
 import { cidForCode } from "../protocol/actions.ts";
 import discovery from "../generated/discovery.ts";
 import type { Manifest } from "../protocol/schema.ts";
-const base = process.env.LIT_API_URL || "https://api.chipotle.litprotocol.com";
+const base = process.env.LIT_API_URL || "https://api2.chipotle.litprotocol.com";
 const master = process.env.CHIPOTLE_MASTER_API_KEY;
 assert.ok(master, "CHIPOTLE_MASTER_API_KEY is required");
 assert.ok(

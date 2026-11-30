@@ -23,32 +23,21 @@ impl<'r> FromRequest<'r> for Peer {
     type Error = ();
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, ()> {
         let peer = req.remote().map(|a| a.ip());
-        let trusted = req
-            .rocket()
-            .state::<Config>()
-            .is_some_and(|cfg| peer.is_some_and(|ip| cfg.trusts_proxy(ip)));
         let headers: Vec<_> = req.headers().get("X-Real-IP").collect();
-        let ip = match client_ip(peer, trusted, &headers) {
-            Ok(ip) => ip,
-            Err(()) => return Outcome::Error((Status::BadRequest, ())),
-        };
-        Outcome::Success(Self(crypto::hash_bytes(ip.to_string().as_bytes())))
+        match client_ip(peer, &headers) {
+            Some(ip) => Outcome::Success(Self(crypto::hash_bytes(ip.to_string().as_bytes()))),
+            None => Outcome::Error((Status::BadRequest, ())),
+        }
     }
 }
-// Railway documents X-Real-IP as the remote client IP. Consume it only from
-// an explicitly configured edge peer; forwarded chains are never trusted.
-fn client_ip(
-    peer: Option<std::net::IpAddr>,
-    trusted: bool,
-    headers: &[&str],
-) -> Result<std::net::IpAddr, ()> {
-    if trusted {
-        if headers.len() != 1 {
-            return Err(());
-        }
-        headers[0].parse().map_err(|_| ())
-    } else {
-        peer.ok_or(())
+// The hosting edge (Railway) sets X-Real-IP to the remote client address and the
+// service is only reachable through it, so a single well-formed value is taken
+// as the client. Anything else falls back to the TCP peer. A deployment that
+// exposes this port directly lets callers choose their own rate-limit bucket.
+fn client_ip(peer: Option<std::net::IpAddr>, headers: &[&str]) -> Option<std::net::IpAddr> {
+    match headers {
+        [one] => one.trim().parse().ok().or(peer),
+        _ => peer,
     }
 }
 
@@ -175,17 +164,15 @@ pub async fn execute(
 mod peer_tests {
     use super::client_ip;
     #[test]
-    fn forwarding_requires_exact_trusted_peer_and_one_valid_address() {
-        let peer = "10.0.0.1".parse().unwrap();
+    fn one_valid_forwarded_address_is_the_client_otherwise_the_peer() {
+        let peer: std::net::IpAddr = "10.0.0.1".parse().unwrap();
         assert_eq!(
-            client_ip(Some(peer), false, &["203.0.113.9"]).unwrap(),
-            peer
+            client_ip(Some(peer), &["203.0.113.9"]).unwrap().to_string(),
+            "203.0.113.9"
         );
         assert_eq!(
-            client_ip(Some(peer), true, &["203.0.113.9"])
-                .unwrap()
-                .to_string(),
-            "203.0.113.9"
+            client_ip(None, &["2001:db8::7"]).unwrap().to_string(),
+            "2001:db8::7"
         );
         for values in [
             vec![],
@@ -193,7 +180,8 @@ mod peer_tests {
             vec!["1.2.3.4, 5.6.7.8"],
             vec!["1.2.3.4", "5.6.7.8"],
         ] {
-            assert!(client_ip(Some(peer), true, &values).is_err());
+            assert_eq!(client_ip(Some(peer), &values), Some(peer));
         }
+        assert_eq!(client_ip(None, &[]), None);
     }
 }

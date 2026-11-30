@@ -22,7 +22,6 @@ async fn revoked_in_flight_session_cannot_rotate_or_refresh() {
     let pool = db::connect(&database).await.unwrap();
     let cfg = Config {
         database_url: database,
-        trusted_proxy_ips: vec![],
         peer_limit_multiplier: 1,
         public_base_url: "http://localhost:55441".into(),
         lit_api_url: "http://127.0.0.1:9".into(),

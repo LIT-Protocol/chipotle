@@ -295,7 +295,7 @@ ID tokens are retained locally for that legacy path, never in the database.
 wallets work without it. ERC-1271/6492 contract wallets are not supported in this release.
 
 `VITE_LIT_API_URL` is the client trust anchor, compiled at build time. It defaults to
-`https://api.chipotle.litprotocol.com`. Do not obtain a replacement endpoint from an
+`https://api2.chipotle.litprotocol.com`. Do not obtain a replacement endpoint from an
 untrusted API response. Public identity discovery runs the fixed `actions/public-key.js` helper through
 Chipotle's existing `POST /core/v1/lit_action`. The secret action's `publicKey` operation
 then signs its encryption-key binding. No new REST endpoint is needed. Bootstrap
