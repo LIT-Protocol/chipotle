@@ -354,7 +354,7 @@ async fn verify_clock_renewal(
         )
         .await?)?;
     *cleanup_clock = Some(clock.clone());
-    let vault = crypto::digest(&serde_json::json!({"renewal_test":nonce}))?;
+    let vault = crypto::digest(&serde_json::json!({"renewalTest":nonce}))?;
     sqlx::query("INSERT INTO kc_vaults(id,authority,authority_cid) VALUES($1,'{}','fixture')")
         .bind(&vault)
         .execute(&mut **tx)
