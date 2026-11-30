@@ -34,6 +34,8 @@ pub const COST_LIT_ACTION_PER_SECOND_CENTS: i64 = 1; // $0.01 per second of exec
 /// Minimum top-up (500 cents = $5.00).
 pub const MIN_TOPUP_CENTS: i64 = 500;
 
+const MANUAL_TOPUP_SOURCE: &str = "manual_topup";
+
 // ─── Errors ──────────────────────────────────────────────────────────────────
 
 /// Why a billing check or charge failed.
@@ -1103,6 +1105,7 @@ pub async fn create_payment_intent(
                 ("currency", "usd"),
                 ("customer", &customer_id),
                 ("payment_method_types[]", "card"),
+                ("metadata[source]", MANUAL_TOPUP_SOURCE),
             ],
         )
         .await?;
@@ -1124,7 +1127,7 @@ pub async fn create_payment_intent(
     Ok((client_secret, pi_id))
 }
 
-/// Stripe idempotency key for the top-up balance transaction of a PaymentIntent.
+/// Stripe idempotency key for a manual top-up balance transaction.
 ///
 /// The key is a pure function of the PaymentIntent ID: every caller that races to
 /// credit the same intent computes the identical key, and Stripe collapses those
@@ -1135,7 +1138,25 @@ fn topup_credit_idempotency_key(payment_intent_id: &str) -> String {
     format!("topup-credit-{payment_intent_id}")
 }
 
-/// Verify a PaymentIntent succeeded and credit the customer's account.
+#[derive(Debug, derive_more::Display)]
+#[display("PaymentIntent is ineligible for manual top-up")]
+pub(crate) struct IneligibleManualTopup;
+
+impl std::error::Error for IneligibleManualTopup {}
+
+fn is_manual_topup(intent: &serde_json::Value) -> bool {
+    let Some(metadata) = intent.get("metadata").and_then(|value| value.as_object()) else {
+        return false;
+    };
+    match metadata.get("source") {
+        Some(source) => source.as_str() == Some(MANUAL_TOPUP_SOURCE),
+        // Older manual intents have no source and an explicit null invoice
+        // on our pinned Stripe version. Every new flow must set its own source.
+        None => intent.get("invoice") == Some(&serde_json::Value::Null),
+    }
+}
+
+/// Verify a manual top-up PaymentIntent succeeded and credit the customer's account.
 ///
 /// Replay protection:
 /// 1. Checks `metadata.credited == "true"` on the PaymentIntent — rejects if already applied.
@@ -1167,6 +1188,12 @@ pub async fn confirm_payment_and_credit(
 
     if resp.body.get("id").and_then(|v| v.as_str()) != Some(payment_intent_id) {
         anyhow::bail!("PaymentIntent id in the Stripe response does not match the request");
+    }
+
+    // lit-payments exclusively credits auto top-ups, including SCA recovery
+    // and reconciliation. Check the origin before any Stripe writes.
+    if !is_manual_topup(&resp.body) {
+        return Err(IneligibleManualTopup.into());
     }
 
     let pi_status = resp
@@ -1294,6 +1321,27 @@ pub async fn list_balance_transactions_in_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_confirmation_only_accepts_manual_or_legacy_topups() {
+        use serde_json::json;
+
+        assert!(is_manual_topup(
+            &json!({"metadata": {"source": "manual_topup"}})
+        ));
+        assert!(is_manual_topup(&json!({"metadata": {}, "invoice": null})));
+        for intent in [
+            json!({"metadata": {"source": "auto_topup"}, "status": "succeeded"}),
+            json!({"metadata": {"source": "other"}}),
+            json!({"metadata": {"source": null}}),
+            json!({"metadata": {}, "invoice": "in_example"}),
+            json!({"metadata": {}}),
+            json!({"metadata": null}),
+            json!({}),
+        ] {
+            assert!(!is_manual_topup(&intent), "{intent}");
+        }
+    }
 
     /// Every replay guard in `confirm_payment_and_credit` (the `credited`
     /// metadata flag and the balance-transaction idempotency key) is keyed on

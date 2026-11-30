@@ -230,6 +230,11 @@
           <!-- ABI drift banner (post-wallet-connect, sovereign only) -->
           <div id="abi-drift-banner" class="abi-drift-banner" role="alert" style="display:none;"></div>
 
+          <aside id="account-handover-notice" class="account-notice" hidden aria-labelledby="account-handover-heading">
+            <strong id="account-handover-heading">Review inherited access</strong>
+            <p>Existing usage keys may allow their holders to export private keys for new wallets. Before creating or funding a wallet, revoke any <a href="#section-usage-keys" data-scroll="usage-keys">usage keys</a> you do not trust and review <a href="#section-groups" data-scroll="groups">group permissions</a>. The account also keeps its billing wallet.</p>
+          </aside>
+
           <!-- New account API key banner (shown once after account creation) -->
           <div id="new-account-banner" class="new-account-banner" style="display:none;" role="alert" aria-live="assertive">
             <div class="new-account-banner-body">

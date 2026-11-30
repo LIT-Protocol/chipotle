@@ -190,14 +190,34 @@ async fn billing_confirm_payment_impl(
         .map_err(wallet_resolution_err)?;
     stripe::confirm_payment_and_credit(&req.payment_intent_id, &wallet, stripe)
         .await
-        .map_err(|e| ApiStatus::internal_server_error(e, "Stripe error"))?;
+        .map_err(confirmation_err)?;
     Ok(AccountOpResponse { success: true })
+}
+
+fn confirmation_err(e: anyhow::Error) -> ApiStatus {
+    if e.is::<stripe::IneligibleManualTopup>() {
+        ApiStatus::bad_request(e, "Invalid payment for manual confirmation")
+    } else {
+        ApiStatus::internal_server_error(e, "Stripe error")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rocket::http::Status;
+
+    #[test]
+    fn ineligible_manual_topup_returns_a_client_error() {
+        assert_eq!(
+            confirmation_err(stripe::IneligibleManualTopup.into()).status,
+            Status::BadRequest
+        );
+        assert_eq!(
+            confirmation_err(anyhow::anyhow!("Stripe unavailable")).status,
+            Status::InternalServerError
+        );
+    }
 
     /// A missing account must map to 401 (the key resolves to no account),
     /// not 500. The wallet-lookup helpers run the contract revert through

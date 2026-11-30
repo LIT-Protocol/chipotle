@@ -7,6 +7,25 @@ import {ViewsFacet} from "../contracts/AccountConfigFacets/ViewsFacet.sol";
 import {NotContractOwner} from "../libraries/LibDiamond.sol";
 
 contract AccountsTest is BaseTest {
+    /// The dashboard reads this slot to distinguish a wallet's original account from an alias.
+    function test_dashboardHandoverStorageSlot() public {
+        address wallet = 0x1111111111111111111111111111111111111111;
+        uint256 walletHash = apiKeyHashOf(wallet);
+        uint256 mappingSlot = uint256(keccak256("com.litprotocol.accountconfig.storage")) + 2;
+        bytes32 slot = keccak256(abi.encode(walletHash, mappingSlot));
+        // Shared with the browser's RPC fixture.
+        assertEq(slot, 0x00e98d6b4d07a5640e45fb7ac19f7fb2689ba8531304e6e6dec16711828625be);
+        assertEq(vm.load(d.diamond, slot), bytes32(0));
+
+        vm.prank(user);
+        writes.newChainSecuredAccount("original", "");
+        uint256 master = apiKeyHashOf(user);
+        assertEq(uint256(vm.load(d.diamond, keccak256(abi.encode(master, mappingSlot)))), master);
+        vm.prank(user);
+        writes.transferChainSecuredAccountOwnership(master, wallet);
+        assertEq(uint256(vm.load(d.diamond, slot)), master);
+    }
+
     function test_newChainSecuredAccount_writesPersistAndAreReadable() public {
         vm.prank(user);
         writes.newChainSecuredAccount("alice", "primary");

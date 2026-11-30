@@ -508,7 +508,7 @@ body.has-api-key .dashboard-wrap {
 }
 
 /* Billing disabled banner (dashboard body) */
-.billing-disabled-banner {
+.billing-disabled-banner, .account-notice {
   background: var(--bg-muted, #f3f4f6);
   border: 1px solid var(--border, #e5e7eb);
   border-radius: 0.5rem;
@@ -517,12 +517,12 @@ body.has-api-key .dashboard-wrap {
   font-size: 0.875rem;
   color: var(--text-muted);
 }
-.billing-disabled-banner strong {
+.billing-disabled-banner strong, .account-notice strong {
   display: block;
   margin-bottom: 0.25rem;
   color: var(--text, #111827);
 }
-.billing-disabled-banner p {
+.billing-disabled-banner p, .account-notice p {
   margin: 0;
   line-height: 1.5;
 }

@@ -85,14 +85,14 @@ export function getChainSecuredHash() {
  * 20 identity sites in core_sdk.js use the wallet-derived hash instead of
  * hashing an (empty) api key string.
  */
-export async function setChainSecuredSession({ walletAddress, apiKeyHash }) {
+export async function setChainSecuredSession({ walletAddress, apiKeyHash, inheritedAccount }) {
   resetPasswordIdentity();
   if (walletAddress) sessionStorage.setItem(STORAGE_KEY_CHAINSECURED_WALLET, walletAddress);
   else sessionStorage.removeItem(STORAGE_KEY_CHAINSECURED_WALLET);
   if (apiKeyHash) sessionStorage.setItem(STORAGE_KEY_CHAINSECURED_HASH, apiKeyHash);
   else sessionStorage.removeItem(STORAGE_KEY_CHAINSECURED_HASH);
   if (_clientInstance) _clientInstance.adminHashOverride = apiKeyHash || null;
-  updateAuthUI();
+  updateAuthUI(inheritedAccount);
 }
 
 /** Clears ChainSecured session markers and the client cache. */
@@ -255,6 +255,7 @@ export function setChainSecuredRpcUrl(v) {
   else sessionStorage.removeItem(STORAGE_KEY_CHAINSECURED_RPC);
   resetClient();
   updateChainSecuredRpcUrlUI();
+  refreshAccountHandoverNotice();
 }
 
 export function isChainSecuredRpcPanelVisible() {
@@ -364,6 +365,8 @@ export async function getClient() {
       get(target, prop) {
         const val = target[prop];
         if (typeof val !== 'function') return val;
+        // This internal storage read only decides whether to display a notice.
+        if (prop === '_usesChainSecuredAdminAlias') return val.bind(target);
         return async function (...args) {
           const apiKey = (args[0] && typeof args[0] === 'object' && args[0].apiKey) || args[0];
           let authPreview;
@@ -565,7 +568,35 @@ let _onAuthReady = null;
 
 export function setOnAuthReady(fn) { _onAuthReady = fn; }
 
-function updateAuthUI() {
+let handoverCheck = 0;
+async function refreshAccountHandoverNotice(inheritedAccount) {
+  const check = ++handoverCheck;
+  const notice = document.getElementById('account-handover-notice');
+  if (!notice) return;
+  const wallet = getChainSecuredWallet();
+  notice.hidden = true;
+  if (getMode() !== 'sovereign' || !wallet || !getChainSecuredHash()) return;
+
+  const heading = document.getElementById('account-handover-heading');
+  try {
+    // A confirmed creation or conversion already establishes the answer, even
+    // while an RPC replica is catching up. Logins and reloads read the chain.
+    if (inheritedAccount === undefined) {
+      const client = await getClient();
+      inheritedAccount = await client._usesChainSecuredAdminAlias(wallet);
+    }
+    if (check !== handoverCheck) return;
+    heading.textContent = 'This wallet became admin of an existing account';
+    notice.hidden = !inheritedAccount;
+  } catch (error) {
+    if (check !== handoverCheck) return;
+    heading.textContent = 'If you received this account, review inherited access';
+    notice.hidden = false;
+    logError('account-handover', error);
+  }
+}
+
+function updateAuthUI(inheritedAccount) {
   const authed = isAuthenticated();
   const isChainSecured = authed && getMode() === 'sovereign' && !!getChainSecuredWallet();
   // Keep the legacy `has-api-key` hook — it's what existing CSS gates the
@@ -575,6 +606,7 @@ function updateAuthUI() {
   document.body.classList.toggle('is-chainsecured', isChainSecured);
   syncLoginRoute();
   renderModeBadge();
+  refreshAccountHandoverNotice(inheritedAccount);
   import('./billing.js').then((m) => m.refreshBillingUI()).catch(() => {});
   if (authed && _onAuthReady) {
     _onAuthReady();
@@ -812,7 +844,8 @@ export function initLogin() {
   const passwordChoice = document.getElementById('login-auth-mode-password');
   if (passwordChoice) passwordChoice.hidden = !passwordEnabled;
   document.body.classList.toggle('password-login-enabled', passwordEnabled);
-  let selected = passwordEnabled ? 'password' : (getMode() === 'sovereign' ? 'sovereign' : 'api');
+  const resumeWallet = getMode() === 'sovereign' && !!getChainSecuredWallet();
+  let selected = passwordEnabled && !resumeWallet ? 'password' : getMode();
   function applyLoginAuthMode(mode, focusActive = false) {
     selected = mode;
     setMode(mode === 'sovereign' ? 'sovereign' : 'api');
@@ -1023,7 +1056,7 @@ async function createChainSecuredAccount(btn) {
     const client = await getClient();
     // Proxy auto-runs ensureSovereignSigner → wallet-connect before the tx.
     const res = await client.newChainSecuredAccount({ accountName: name, accountDescription: desc });
-    await setChainSecuredSession({ walletAddress: res.wallet_address, apiKeyHash: res.api_key_hash });
+    await setChainSecuredSession({ walletAddress: res.wallet_address, apiKeyHash: res.api_key_hash, inheritedAccount: false });
     analytics.capture('signup_completed', { method: 'wallet' });
     showChainSecuredBanner(res.wallet_address);
     const nameEl = document.getElementById('new-chainsecured-name');
@@ -1130,7 +1163,7 @@ export async function convertToChainSecured() {
     showActionProgress('Convert to ChainSecured', 'Conversion confirmed. Switching to ChainSecured mode…');
     setMode('sovereign');
     setApiKey('');
-    await setChainSecuredSession({ walletAddress: res.wallet_address, apiKeyHash: res.api_key_hash });
+    await setChainSecuredSession({ walletAddress: res.wallet_address, apiKeyHash: res.api_key_hash, inheritedAccount: true });
     closeActionProgress();
     showStatus('dashboard-status', 'Account converted. Reloading as ChainSecured…', 'success');
     setTimeout(() => location.reload(), 600);
@@ -1163,7 +1196,7 @@ export async function changeChainSecuredOwnership() {
   if (!newAdmin) return;
 
   const ok = await confirmDelete(
-    `Transfer ownership to ${newAdmin}?\n\nYour connected wallet will lose admin access immediately and the new wallet becomes the sole on-chain admin. This cannot be undone — there is no way to recover access from the previous wallet.\n\nYou will be asked to sign the transaction with your current wallet, and signed out after it confirms.`,
+    `Transfer ownership to ${newAdmin}?\n\nThe new wallet becomes the sole admin. Your current wallet loses admin access permanently and cannot undo the transfer. Existing usage keys keep their permissions, including any access to future wallets. The billing wallet stays the same.\n\nYou will be asked to sign the transaction with your current wallet, and signed out after it confirms.`,
     { title: 'Confirm ownership change', confirmLabel: 'Transfer' },
   );
   if (!ok) return;
