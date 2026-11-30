@@ -52,6 +52,7 @@ const server = http.createServer(async (req, res) => {
     const complete = async (id: string) => {
       const checkout = checkouts.get(id);
       if (!checkout) throw new Error("Unknown checkout");
+      if (checkout.status === "expired") throw new Error("Checkout expired");
       if (checkout.status === "open") {
         checkout.status = "complete";
         const subscription = {
@@ -109,6 +110,8 @@ const server = http.createServer(async (req, res) => {
         eventId,
         price,
         quantity,
+        invoiceStatus,
+        billingReason,
       } = JSON.parse(raw);
       const sub = [...subscriptions.values()].find(
         (s) => s.customer === customer,
@@ -122,6 +125,10 @@ const server = http.createServer(async (req, res) => {
           : now() + 30 * 86400;
       if (paid !== undefined)
         sub.latest_invoice = { status: paid ? "paid" : "open", paid };
+      if (invoiceStatus !== undefined)
+        sub.latest_invoice.status = invoiceStatus;
+      if (billingReason !== undefined)
+        sub.latest_invoice.billing_reason = billingReason;
       if (price !== undefined) sub.items.data[0].price.id = price;
       if (quantity !== undefined) sub.items.data[0].quantity = quantity;
       const response = await webhook(
@@ -176,6 +183,13 @@ const server = http.createServer(async (req, res) => {
         },
       };
       customers.set(result.id, result);
+    } else if (url.pathname.startsWith("/v1/subscriptions/")) {
+      result = subscriptions.get(url.pathname.split("/").pop()!);
+      if (!result) {
+        res.statusCode = 404;
+        return send({ error: { code: "resource_missing" } });
+      }
+      if (req.method === "DELETE") result.status = "canceled";
     } else if (url.pathname === "/v1/subscriptions")
       result = {
         has_more: false,
@@ -202,9 +216,25 @@ const server = http.createServer(async (req, res) => {
         success_url: form.get("success_url"),
       };
       checkouts.set(id, result);
-    } else if (url.pathname.startsWith("/v1/checkout/sessions/"))
-      result = checkouts.get(url.pathname.split("/").at(-1)!);
-    else if (url.pathname === "/v1/billing_portal/sessions")
+    } else if (
+      url.pathname === "/v1/checkout/sessions" &&
+      req.method === "GET"
+    ) {
+      result = {
+        has_more: false,
+        data: [...checkouts.values()].filter(
+          (s) => s.customer === url.searchParams.get("customer"),
+        ),
+      };
+    } else if (url.pathname.startsWith("/v1/checkout/sessions/")) {
+      const parts = url.pathname.split("/");
+      result = checkouts.get(parts[4]);
+      if (parts[5] === "expire" && req.method === "POST") {
+        if (result?.status !== "open")
+          throw new Error("Only open checkout can expire");
+        result.status = "expired";
+      }
+    } else if (url.pathname === "/v1/billing_portal/sessions")
       result = { url: `${base}/portal/${form.get("customer")}` };
     else {
       res.writeHead(404);

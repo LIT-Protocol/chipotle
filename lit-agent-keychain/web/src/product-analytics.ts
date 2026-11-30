@@ -2,7 +2,44 @@ import { createAnalytics } from "./analytics.js";
 import { digest } from "../../protocol/crypto.ts";
 import type { Owner } from "../../protocol/schema.ts";
 
-export const analytics = createAnalytics("keychain");
+const transport = createAnalytics("keychain");
+const CONSENT = "keychain-analytics-consent";
+export function analyticsAllowed(): boolean {
+  try {
+    return localStorage.getItem(CONSENT) === "yes";
+  } catch {
+    return false;
+  }
+}
+export function setAnalyticsAllowed(allowed: boolean) {
+  try {
+    localStorage.setItem(CONSENT, allowed ? "yes" : "no");
+  } catch {
+    /* Optional storage. */
+  }
+  if (!allowed) {
+    transport.reset();
+    document.cookie =
+      "lit_analytics_v1=; Domain=litprotocol.com; Path=/; Max-Age=0; SameSite=Lax; Secure";
+  }
+}
+export const analytics: ReturnType<typeof createAnalytics> = {
+  capture: (...args) => {
+    if (analyticsAllowed()) transport.capture(...args);
+  },
+  page: (...args) => {
+    if (analyticsAllowed()) transport.page(...args);
+  },
+  identify: (...args) => {
+    if (analyticsAllowed()) transport.identify(...args);
+  },
+  group: (...args) => {
+    if (analyticsAllowed()) transport.group(...args);
+  },
+  reset: () => {
+    if (analyticsAllowed()) transport.reset();
+  },
+};
 
 export function trackKeychainSession(
   owner: Owner,

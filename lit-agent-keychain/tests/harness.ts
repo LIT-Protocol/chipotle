@@ -86,9 +86,14 @@ export class Harness {
       crypto: webcrypto,
       fetch: this.fetch,
       TextEncoder,
+      Uint8Array,
+      ArrayBuffer,
       TextDecoder,
       URL,
       URLSearchParams,
+      Event,
+      CustomEvent,
+      EventTarget,
       AbortController,
       Response,
       Request,
@@ -112,7 +117,7 @@ export class Harness {
     });
     if (process.env.KEYCHAIN_TEST_DEBUG)
       code = code.replace(
-        'catch{return{ok:!1,error:"access_denied"}}',
+        /catch\{return\{ok:!1,error:"(?:access_denied|authorization_denied)"\}\}/g,
         "catch(error){throw error}",
       );
     const result = await vm.runInContext(

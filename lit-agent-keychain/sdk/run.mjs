@@ -6,6 +6,44 @@ import { constants } from "node:os";
 import { open, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// Variables that change how the child process loads code, resolves programs or
+// routes its network traffic. A secret is injected under its own name by
+// default, and that name is chosen by whoever owns the vault, so these are never
+// filled implicitly: the person running the command must map them with --env.
+const RESERVED_EXACT = new Set(
+  (
+    "PATH HOME SHELL IFS ENV BASH_ENV CDPATH PS4 PROMPT_COMMAND ZDOTDIR TMPDIR " +
+    "NODE_OPTIONS NODE_PATH NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED " +
+    "PYTHONPATH PYTHONSTARTUP PYTHONHOME PYTHONINSPECT PYTHONUSERBASE " +
+    "PERL5OPT PERL5LIB PERLLIB PERL5DB RUBYOPT RUBYLIB GEM_HOME GEM_PATH " +
+    "JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS CLASSPATH " +
+    "HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY FTP_PROXY " +
+    "SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE " +
+    "GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS GIT_EXEC_PATH GIT_PROXY_COMMAND " +
+    "GIT_EXTERNAL_DIFF GIT_PAGER GIT_EDITOR GIT_TEMPLATE_DIR GIT_DIR " +
+    "EDITOR VISUAL PAGER BROWSER SSH_ASKPASS SSH_AUTH_SOCK " +
+    "XDG_CONFIG_HOME DOCKER_HOST KUBECONFIG CHIPOTLE_USAGE_API_KEY"
+  ).split(" "),
+);
+const RESERVED_PREFIX = [
+  "LD_",
+  "DYLD_",
+  "GIT_CONFIG",
+  "NPM_CONFIG_",
+  "BASH_FUNC_",
+  "KEYCHAIN_",
+];
+// Where a client sends its requests (and so its real credentials).
+const RESERVED_SUFFIX = ["_BASE_URL", "_API_BASE", "_API_URL", "_ENDPOINT"];
+/** Whether `name` must be mapped explicitly with --env before `run` sets it. */
+export function reservedEnvName(name) {
+  const upper = name.toUpperCase();
+  return (
+    RESERVED_EXACT.has(upper) ||
+    RESERVED_PREFIX.some((prefix) => upper.startsWith(prefix)) ||
+    RESERVED_SUFFIX.some((suffix) => upper.endsWith(suffix))
+  );
+}
 
 /**
  * Parses `run` arguments after the command word:
@@ -116,6 +154,7 @@ export function planInjection(list, { only, rename, files = {} }) {
   }
   const plan = [];
   const skipped = [];
+  const refused = [];
   const usedVars = new Map();
   const usedPaths = new Map();
   for (const { ref, secret } of wanted) {
@@ -145,6 +184,15 @@ export function planInjection(list, { only, rename, files = {} }) {
         throw new Error(
           `Secret "${name}" is not a valid environment variable name; map it with --env ${name}=SOME_NAME or --file ${name}=PATH`,
         );
+      if (renamed === undefined && reservedEnvName(envVar)) {
+        const how = `map it explicitly with --env ${secret.id ?? name}=${envVar} if you really intend that`;
+        if (only)
+          throw new Error(
+            `Secret "${name}" would set ${envVar}, which controls how the command loads code or reaches the network; ${how}`,
+          );
+        refused.push({ name, how });
+        continue;
+      }
       const clash = usedVars.get(envVar);
       if (clash !== undefined && clash !== secret)
         throw new Error(
@@ -161,9 +209,11 @@ export function planInjection(list, { only, rename, files = {} }) {
     throw new Error(
       only
         ? "Nothing to inject"
-        : 'This config has no export-release secrets to inject; every secret is "use inside Lit"',
+        : refused.length
+          ? `Nothing to inject: ${refused.map((r) => `"${r.name}"`).join(", ")} would set a reserved variable`
+          : 'This config has no export-release secrets to inject; every secret is "use inside Lit"',
     );
-  return { plan, skipped };
+  return { plan, skipped, refused };
 }
 
 /**
@@ -179,15 +229,25 @@ export async function runWithSecrets(
   { only, rename, files, command },
   { spawn, env, stderr, process: proc },
 ) {
-  const { plan, skipped } = planInjection(await client.list(), {
+  const { plan, skipped, refused } = planInjection(await client.list(), {
     only,
     rename,
     files,
   });
+  for (const { name, how } of refused)
+    stderr.write(
+      `Keychain: not injecting "${name}": that variable name controls how the command loads code or reaches the network; ${how}\n`,
+    );
   for (const name of skipped)
     stderr.write(
       `Keychain: skipping "${name}" (use inside Lit only, no value to inject)\n`,
     );
+  for (const { envVar } of plan) {
+    if (envVar !== undefined && Object.hasOwn(env, envVar))
+      throw new Error(
+        `Refusing to overwrite existing environment variable ${envVar}`,
+      );
+  }
   const values = await Promise.all(plan.map(({ name }) => client.get(name)));
   const written = [];
   try {

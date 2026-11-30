@@ -5,8 +5,10 @@ on:
       - 'lit-agent-keychain/**'
       - 'lit-actions/**'
       - 'vendor/ipfs-hasher/**'
+      - 'vendor/ref-swap/**'
       - 'vendor/hickory-proto/**'
       - '.github/workflows/keychain-ci.yml'
+      - '.github/workflows/keychain-publish.yml'
 permissions:
   contents: read
 concurrency:
@@ -38,14 +40,19 @@ jobs:
       run:
         working-directory: lit-agent-keychain
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # Third-party actions are pinned to commits: this job later holds a Stripe
+      # sandbox key, and a moved tag would run unreviewed code beside it.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: lit-agent-keychain/package-lock.json
-      - uses: dtolnay/rust-toolchain@1.91
+      - uses: dtolnay/rust-toolchain@dd87c1884d4b74c592b9ad3151acd86a8a80c6f2 # 1.91
         with:
+          toolchain: '1.91'
           components: rustfmt, clippy
       - run: npm ci
       - name: npm audit (exceptions in npm-audit-allowlist.json)
@@ -56,6 +63,9 @@ jobs:
         env:
           PR_REPOSITORY: ${{ github.repository }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # Checkout leaves no token in git config, so the one fetch below
+          # authenticates itself and nothing later in the job inherits it.
+          FETCH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Private source deliberately retains explanations omitted from the
@@ -66,7 +76,9 @@ jobs:
           # Cargo.lock is left out: the Rust lockfile is not an input to the
           # npm package, so a Rust dependency update alone needs no release.
           if [ "$PR_REPOSITORY" = "LIT-Protocol/chipotle-private" ]; then
-            git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+            auth=$(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
             if git diff --quiet "$PR_BASE_SHA" HEAD -- ':(top)lit-agent-keychain' \
               ':(top,exclude)lit-agent-keychain/Cargo.lock'; then
               echo "Keychain tree unchanged from private PR base; no SDK release required."
@@ -78,6 +90,14 @@ jobs:
             fi
           fi
           node scripts/publish-sdk.mjs --check
+      - name: Install Rust advisory checker
+        run: cargo install cargo-audit --version 0.22.0 --locked
+      - name: Test reviewed ref-swap Rust 1.91 backport
+        run: cargo test --manifest-path ../vendor/ref-swap/Cargo.toml --locked
+      - name: Model-check ref-swap concurrency
+        run: RUSTFLAGS="--cfg loom" cargo test --manifest-path ../vendor/ref-swap/Cargo.toml --locked --tests
+      - name: Audit enabled Rust dependency graph
+        run: node scripts/audit-rust.mjs
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: npx playwright install --with-deps chromium
@@ -102,7 +122,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y libsqlite3-dev libclang-dev protobuf-compiler
           npm run test:runtime
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: keychain-browser-failures

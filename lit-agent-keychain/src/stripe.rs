@@ -92,6 +92,114 @@ impl Stripe {
         self.request(reqwest::Method::POST, path, form, Some(idempotency))
             .await
     }
+    pub async fn cancel_subscription(&self, id: &str) -> Result<()> {
+        if !valid_id(id, "sub_") {
+            bail!("invalid subscription id");
+        }
+        let path = format!("/subscriptions/{id}");
+        let current = self.get(&path, &[]).await?;
+        if current["status"] == "canceled" {
+            return Ok(());
+        }
+        self.request(reqwest::Method::DELETE, &path, &[], None)
+            .await?;
+        Ok(())
+    }
+    /// Close every checkout before canceling subscriptions, including a checkout
+    /// completed concurrently with account deletion. The customer belongs only
+    /// to this vault. Failed/ambiguous operations leave durable cleanup pending.
+    pub async fn cancel_customer_billing(&self, customer: &str) -> Result<()> {
+        if !valid_id(customer, "cus_") {
+            bail!("invalid customer id");
+        }
+        let mut after: Option<String> = None;
+        for page in 0..100 {
+            let mut query = vec![("customer", customer.to_owned()), ("limit", "100".into())];
+            if let Some(id) = &after {
+                query.push(("starting_after", id.clone()));
+            }
+            let sessions = self.get("/checkout/sessions", &query).await?;
+            let data = sessions["data"]
+                .as_array()
+                .context("invalid checkout inventory")?;
+            for session in data {
+                let id = session["id"]
+                    .as_str()
+                    .filter(|id| valid_id(id, "cs_"))
+                    .context("invalid checkout id")?;
+                let path = format!("/checkout/sessions/{id}");
+                let mut current = session.clone();
+                if current["status"] == "open" {
+                    // A failed expiration may mean it completed concurrently.
+                    let _ = self
+                        .post(
+                            &format!("{path}/expire"),
+                            &[],
+                            &format!("delete-vault-expire-{id}"),
+                        )
+                        .await;
+                    current = self.get(&path, &[]).await?;
+                }
+                match current["status"].as_str() {
+                    Some("expired") => {}
+                    Some("complete") => {
+                        let subscription = current["subscription"]
+                            .as_str()
+                            .or_else(|| current["subscription"]["id"].as_str())
+                            .context("completed checkout subscription pending")?;
+                        self.cancel_subscription(subscription).await?;
+                    }
+                    _ => bail!("checkout expiration pending"),
+                }
+            }
+            if sessions["has_more"] == false {
+                break;
+            }
+            if page == 99 {
+                bail!("checkout inventory incomplete");
+            }
+            after = Some(
+                data.last()
+                    .and_then(|s| s["id"].as_str())
+                    .context("missing checkout cursor")?
+                    .to_owned(),
+            );
+        }
+        let mut after: Option<String> = None;
+        for page in 0..100 {
+            let mut query = vec![
+                ("customer", customer.to_owned()),
+                ("status", "all".into()),
+                ("limit", "100".into()),
+            ];
+            if let Some(id) = &after {
+                query.push(("starting_after", id.clone()));
+            }
+            let subscriptions = self.get("/subscriptions", &query).await?;
+            let data = subscriptions["data"]
+                .as_array()
+                .context("invalid subscription inventory")?;
+            for subscription in data {
+                let id = subscription["id"]
+                    .as_str()
+                    .context("missing subscription id")?;
+                self.cancel_subscription(id).await?;
+            }
+            if subscriptions["has_more"] == false {
+                return Ok(());
+            }
+            if page == 99 {
+                bail!("subscription inventory incomplete");
+            }
+            after = Some(
+                data.last()
+                    .and_then(|s| s["id"].as_str())
+                    .context("missing subscription cursor")?
+                    .to_owned(),
+            );
+        }
+        bail!("billing cleanup incomplete")
+    }
     pub async fn validate_configuration(&self) -> Result<()> {
         if !valid_id(&self.price, "price_") || !valid_id(&self.portal_configuration, "bpc_") {
             bail!("invalid Stripe configuration IDs");

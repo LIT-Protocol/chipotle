@@ -1,6 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFile, readdir } from "node:fs/promises";
+import {
+  cp,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -397,6 +407,86 @@ test("the template archive is append-only, content-addressed and newest-first", 
   }
   // The authority has been released more than once; both versions are retained.
   assert.ok(index.authority.length >= 2);
+  // Order is the recorded release order (newest first), never hash order.
+  for (const [name, released] of Object.entries<string[]>(lock.releases))
+    assert.deepEqual(index[name], [...released].reverse());
+  assert.deepEqual(
+    Object.keys(lock.releases).sort(),
+    Object.keys(index).sort(),
+  );
+});
+test("the build rejects a deleted, unrecorded or reordered archived release", async () => {
+  // Run the real build script against a scratch copy of its inputs.
+  const scratch = await mkdtemp(path.join(tmpdir(), "keychain-archive-"));
+  try {
+    for (const entry of [
+      "actions",
+      "scripts",
+      "protocol",
+      "package.json",
+      "tsconfig.json",
+    ])
+      await cp(entry, path.join(scratch, entry), { recursive: true });
+    await symlink(
+      path.resolve("node_modules"),
+      path.join(scratch, "node_modules"),
+    );
+    const build = () =>
+      spawnSync(
+        process.execPath,
+        ["--import", "tsx", "scripts/build-actions.ts"],
+        {
+          cwd: scratch,
+          encoding: "utf8",
+          env: { ...process.env, KEYCHAIN_UPDATE_ACTION_LOCK: "" },
+        },
+      );
+    const lockFile = path.join(scratch, "actions/catalog.lock.json");
+    const pristine = await readFile(lockFile, "utf8");
+    assert.equal(build().status, 0, "an untouched copy builds");
+
+    const lock = JSON.parse(pristine);
+    const older = lock.releases.authority[0];
+    const victim = path.join(
+      scratch,
+      "actions/archive/authority",
+      older + ".js",
+    );
+    const bytes = await readFile(victim, "utf8");
+    await rm(victim);
+    let result = build();
+    assert.notEqual(result.status, 0);
+    assert.match(
+      result.stderr,
+      /is missing; released templates are never deleted/,
+    );
+    await writeFile(victim, bytes);
+
+    // Self-consistent bytes nobody released would otherwise become a signer.
+    const rogue = "var KeychainAction={run:async()=>({ok:true})};";
+    const rogueFile = path.join(
+      scratch,
+      "actions/archive/authority",
+      createHash("sha256").update(rogue).digest("hex") + ".js",
+    );
+    await writeFile(rogueFile, rogue);
+    result = build();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /is not a recorded release/);
+    await rm(rogueFile);
+
+    // The current template must be the newest recorded release.
+    const reordered = structuredClone(lock);
+    reordered.releases.authority.reverse();
+    await writeFile(lockFile, JSON.stringify(reordered, null, 2) + "\n");
+    result = build();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /never reverts to earlier bytes/);
+    await writeFile(lockFile, pristine);
+    assert.equal(build().status, 0);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 });
 test("bound fetch accepts exactly one label under a wildcard host and nothing else", async () => {
   const definition = catalog.supabase_tables as UseDefinition;

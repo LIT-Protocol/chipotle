@@ -68,6 +68,9 @@ async fn reconcile_locked(
     // Every plan, including Free, sponsors execution of enrolled secret actions.
     // Billing bounds storage; nothing is revoked when a subscription lapses.
     subscriptions::lock(tx, vault).await?;
+    sqlx::query("WITH expired AS (UPDATE kc_execution_actions a SET removing=true WHERE a.vault_id=$1 AND NOT a.removing AND a.created_at < now()-interval '1 hour' AND NOT EXISTS(SELECT 1 FROM kc_secrets s WHERE s.vault_id=a.vault_id AND s.id=a.secret_id) RETURNING action_cid) INSERT INTO kc_audit(vault_id,event,object_hash) SELECT $1,'preparation_expired',action_cid FROM expired")
+        .bind(vault).execute(&mut **tx).await.map_err(api::internal)?;
+
     let pending: Option<String> =
         sqlx::query_scalar("SELECT revoking_key FROM kc_execution_accounts WHERE vault_id=$1")
             .bind(vault)
@@ -159,7 +162,7 @@ async fn reconcile_locked(
         // Incremental addition has no such cap and is idempotent. A bounded batch
         // resumes abandoned enrollments in the worker. Foreground enrollment
         // applies only its requested CID; issuing a key never waits on backlog.
-        let pending: Vec<String> = sqlx::query_scalar("SELECT action_cid FROM kc_execution_actions WHERE vault_id=$1 AND NOT applied AND ($2::text IS NULL OR action_cid=$2) ORDER BY created_at,action_cid LIMIT 10")
+        let pending: Vec<String> = sqlx::query_scalar("SELECT action_cid FROM kc_execution_actions WHERE vault_id=$1 AND NOT applied AND NOT removing AND ($2::text IS NULL OR action_cid=$2) ORDER BY created_at,action_cid LIMIT 10")
             .bind(vault).bind(requested_cid).fetch_all(&mut **tx).await.map_err(api::internal)?;
         for cid in pending {
             lit.add_action(secret_group, &cid)
@@ -265,6 +268,7 @@ pub async fn retire(
     vault: &str,
     secret: &str,
 ) -> Result<(), ApiError> {
+    let _remote_work = crate::db::remote_work().await?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
     subscriptions::lock(&mut tx, vault).await?;
     let group: Option<i64> =
@@ -284,6 +288,7 @@ pub async fn reconcile(
     cfg: &Config,
     vault: &str,
 ) -> Result<(), ApiError> {
+    let _remote_work = crate::db::admit(crate::db::Work::Background).await?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
     reconcile_locked(&mut tx, lit, cfg, vault, false, None).await?;
     tx.commit().await.map_err(api::internal)
@@ -297,7 +302,9 @@ pub async fn key(
     cfg: &State<Config>,
 ) -> ApiResult<Value> {
     billing::reserve(pool, &format!("usage-key:{}", session.vault_id), 3600, 30).await?;
+    let _remote_work = crate::db::remote_work().await?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
+    crate::registry::lock_session(&mut tx, &session).await?;
     let key = reconcile_locked(&mut tx, lit, cfg, &session.vault_id, true, None)
         .await?
         .ok_or_else(|| unavailable("missing key"))?;
@@ -319,7 +326,9 @@ pub async fn rotate(
         10,
     )
     .await?;
+    let _remote_work = crate::db::remote_work().await?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
+    crate::registry::lock_session(&mut tx, &session).await?;
     subscriptions::lock(&mut tx, &session.vault_id).await?;
     let encrypted: Option<String> =
         sqlx::query_scalar("SELECT encrypted_key FROM kc_execution_accounts WHERE vault_id=$1")
@@ -347,6 +356,7 @@ pub async fn rotate(
     }
     tx.commit().await.map_err(api::internal)?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
+    crate::registry::lock_session(&mut tx, &session).await?;
     let key = reconcile_locked(&mut tx, lit, cfg, &session.vault_id, true, None)
         .await?
         .ok_or_else(|| unavailable("missing key"))?;
@@ -357,7 +367,7 @@ pub async fn rotate(
 pub async fn enroll(
     _origin: SameOrigin,
     session: Session,
-    body: Json<Signed>,
+    body: crate::api::PrivateJson<Signed>,
     pool: &State<PgPool>,
     lit: &State<Chipotle>,
     cfg: &State<Config>,
@@ -376,7 +386,7 @@ pub async fn enroll(
     let cid = field(&body.document, "actionCid")
         .map_err(api::invalid)?
         .to_owned();
-    enroll_cid(vault, &manifest, &cid, pool, lit, cfg).await
+    enroll_cid(&session, &manifest, &cid, pool, lit, cfg).await
 }
 /// Unsigned request to make a not-yet-approved secret action executable by the
 /// vault's own execution key.
@@ -400,7 +410,7 @@ pub struct PrepareAction {
 pub async fn prepare(
     _origin: SameOrigin,
     session: Session,
-    body: Json<PrepareAction>,
+    body: crate::api::PrivateJson<PrepareAction>,
     pool: &State<PgPool>,
     lit: &State<Chipotle>,
     cfg: &State<Config>,
@@ -414,32 +424,41 @@ pub async fn prepare(
     // Must name one of this vault's authority releases (key_for enforces that);
     // the key itself is not needed because nothing is signed yet.
     crate::authority::key_for(pool, lit, vault, &manifest.authority_cid).await?;
-    enroll_cid(vault, &manifest, &action_cid, pool, lit, cfg).await
+    enroll_cid(&session, &manifest, &action_cid, pool, lit, cfg).await
 }
 async fn enroll_cid(
-    vault: &str,
+    session: &Session,
     manifest: &Manifest,
     cid: &str,
     pool: &PgPool,
     lit: &Chipotle,
     cfg: &Config,
 ) -> ApiResult<Value> {
+    let vault = &session.vault_id;
+    let _remote_work = crate::db::remote_work().await?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
+    crate::registry::lock_session(&mut tx, session).await?;
     let plan = subscriptions::require_capacity(&mut tx, vault, false).await?;
     let cids = actions::secret_cids(manifest).map_err(api::invalid)?;
     if manifest.vault_id != *vault || !cids.iter().any(|c| c == cid) {
         return Err(api::err(Status::Forbidden, "wrong_manifest"));
     }
     crate::authority::ensure_granted(&mut tx, lit, vault, &manifest.authority_cid).await?;
-    let existing: Option<String> = sqlx::query_scalar(
-        "SELECT action_cid FROM kc_execution_actions WHERE vault_id=$1 AND secret_id=$2",
+    let existing: Option<(String, bool)> = sqlx::query_as(
+        "SELECT action_cid, removing OR (created_at < now()-interval '1 hour' AND NOT EXISTS(SELECT 1 FROM kc_secrets s WHERE s.vault_id=a.vault_id AND s.id=a.secret_id)) FROM kc_execution_actions a WHERE vault_id=$1 AND secret_id=$2",
     )
     .bind(vault)
     .bind(&manifest.secret_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(api::internal)?;
-    if let Some(existing) = existing {
+    if let Some((existing, expired)) = existing {
+        if expired {
+            return Err(api::err(
+                Status::Conflict,
+                "preparation_expired_create_again",
+            ));
+        }
         if existing != cid {
             return Err(api::err(Status::Conflict, "action_already_registered"));
         }
@@ -448,7 +467,7 @@ async fn enroll_cid(
             return Err(api::err(Status::BadRequest, "release_deprecated"));
         }
         let count: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM kc_execution_actions WHERE vault_id=$1")
+            sqlx::query_scalar("SELECT count(*) FROM kc_execution_actions a WHERE vault_id=$1 AND NOT removing AND (created_at >= now()-interval '1 hour' OR EXISTS(SELECT 1 FROM kc_secrets s WHERE s.vault_id=a.vault_id AND s.id=a.secret_id))")
                 .bind(vault)
                 .fetch_one(&mut *tx)
                 .await
@@ -481,6 +500,7 @@ async fn enroll_cid(
     // retried from durable state without leaving an untracked granted CID.
     tx.commit().await.map_err(api::internal)?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
+    crate::registry::lock_session(&mut tx, session).await?;
     reconcile_locked(&mut tx, lit, cfg, vault, false, Some(cid)).await?;
     tx.commit().await.map_err(api::internal)?;
     Ok(Json(json!({"ok":true})))

@@ -1,3 +1,21 @@
+## Local vault trust
+
+An agent only receives secrets from vaults it has accepted. Before using the CLI
+or MCP server, run `npx @lit-protocol/keychain@2.4.1 trust identity.json <vault-id>`
+(it records the vault in `allowedVaultIds` in your private identity JSON; `untrust`
+removes it). Obtain that ID directly from the owner through a trusted channel and
+never accept one from anywhere else: the owner of a trusted vault chooses the names
+and values of the secrets your agent is handed. SDK callers pass
+`{ allowedVaultIds: [vaultId] }` to `LiveKeychain`. With no trusted vault, every
+call fails with `NoTrustedVaultsError` rather than returning an empty list, and a
+client older than 2.4.1 is told by the service to update.
+
+`keychain run` refuses to overwrite any existing environment variable, and never
+fills a variable that changes how the child loads code or reaches the network
+(`NODE_OPTIONS`, `LD_*`, `DYLD_*`, `BASH_ENV`, `PYTHONSTARTUP`, `GIT_CONFIG*`, proxy
+variables, `*_BASE_URL` and similar) from a secret's own name; map it explicitly
+with `--env SECRET=VAR` if you intend that. Prefer `--only`.
+
 # @lit-protocol/keychain
 
 The agent generates and holds an Ed25519 signing key. An owner authorizes its
@@ -7,8 +25,8 @@ Execution goes directly to Chipotle with a scoped, per-vault usage key funded by
 Keychain. That billing key does not authorize secret access by itself.
 
 ```sh
-npm install @lit-protocol/keychain@2.4.0
-npx @lit-protocol/keychain@2.4.0 init ./agent-identity.json
+npm install @lit-protocol/keychain@2.4.1
+npx @lit-protocol/keychain@2.4.1 init ./agent-identity.json
 ```
 
 Give only the **public key** to the owner. On **Secrets → + Add agent**, approve
@@ -88,18 +106,18 @@ receives it over TLS. `get`/`run` are not service operations. MCP uses
 not evidence that your provider account or a live service call has succeeded.
 
 `await keychain.list()` reports each secret's action and input shape; `ACTIONS` exports the
-full catalog compiled into the client. `npx @lit-protocol/keychain@2.4.0 actions` prints it from the CLI and
-`npx @lit-protocol/keychain@2.4.0 use <identity> <name> '<json-input>'` runs one.
+full catalog compiled into the client. `npx @lit-protocol/keychain@2.4.1 actions` prints it from the CLI and
+`npx @lit-protocol/keychain@2.4.1 use <identity> <name> '<json-input>'` runs one.
 
 CLI reads write the requested result to stdout. Avoid sending credential output to logs.
-`npx @lit-protocol/keychain@2.4.0 --help` prints usage and `--version` prints the
+`npx @lit-protocol/keychain@2.4.1 --help` prints usage and `--version` prints the
 installed version. Identity files with an explicit unsupported version or a public
 key inconsistent with their private key are rejected; do not hand-edit key fields.
 After `keychain.destroy()`, create a new client before calling `get`, `use` or
 `attest` again: destroyed instances fail locally.
 
 ```sh
-npx @lit-protocol/keychain@2.4.0 get ./agent-identity.json API_KEY
+npx @lit-protocol/keychain@2.4.1 get ./agent-identity.json API_KEY
 ```
 
 For tools that need the raw credential in their environment, `run` skips stdout
@@ -109,9 +127,9 @@ with the child's status. The Keychain CLI itself does not print the value; a chi
 program can still log or disclose it, including into model context:
 
 ```sh
-npx @lit-protocol/keychain@2.4.0 run ./agent-identity.json -- stripe balance retrieve
-npx @lit-protocol/keychain@2.4.0 run ./id.json --only DATABASE_URL -- psql
-npx @lit-protocol/keychain@2.4.0 run ./id.json --env OPENAI_PROD=OPENAI_API_KEY -- python agent.py
+npx @lit-protocol/keychain@2.4.1 run ./agent-identity.json -- stripe balance retrieve
+npx @lit-protocol/keychain@2.4.1 run ./id.json --only DATABASE_URL -- psql
+npx @lit-protocol/keychain@2.4.1 run ./id.json --env OPENAI_PROD=OPENAI_API_KEY -- python agent.py
 ```
 
 `--only A,B` injects a subset; `--env SECRET=ENV_VAR` renames a variable for tools
@@ -129,9 +147,9 @@ when the command exits. A `--file` secret stays out of the environment unless `-
 names it too. Multi-line values such as PEM keys are written byte for byte.
 
 ```sh
-npx @lit-protocol/keychain@2.4.0 run ./id.json --file GCP_SA=/tmp/sa.json -- \
+npx @lit-protocol/keychain@2.4.1 run ./id.json --file GCP_SA=/tmp/sa.json -- \
   env GOOGLE_APPLICATION_CREDENTIALS=/tmp/sa.json gcloud storage ls
-npx @lit-protocol/keychain@2.4.0 run ./id.json --file KUBECONFIG_PROD=./kubeconfig -- \
+npx @lit-protocol/keychain@2.4.1 run ./id.json --file KUBECONFIG_PROD=./kubeconfig -- \
   kubectl --kubeconfig ./kubeconfig get pods
 ```
 
@@ -173,7 +191,7 @@ is sent (verification itself fetches attestation evidence and governance state).
    automatically in the CLI/MCP paths.
 
 ```sh
-npx @lit-protocol/keychain@2.4.0 attest                 # prints the full report for the default origin
+npx @lit-protocol/keychain@2.4.1 attest                 # prints the full report for the default origin
 ```
 
 Independently compare your chosen `litApiUrl` with the endpoint supplied by your trusted
@@ -252,9 +270,9 @@ with any MCP client in one line; pass only the private identity path for live di
 
 ```sh
 # Claude Code
-claude mcp add lit-keychain -- npx -y @lit-protocol/keychain@2.4.0 mcp /absolute/path/agent-identity.json
+claude mcp add lit-keychain -- npx -y @lit-protocol/keychain@2.4.1 mcp /absolute/path/agent-identity.json
 # Codex CLI
-codex mcp add lit-keychain -- npx -y @lit-protocol/keychain@2.4.0 mcp /absolute/path/agent-identity.json
+codex mcp add lit-keychain -- npx -y @lit-protocol/keychain@2.4.1 mcp /absolute/path/agent-identity.json
 ```
 
 Cursor, Windsurf and similar clients take the same command in their JSON config:
@@ -266,7 +284,7 @@ Cursor, Windsurf and similar clients take the same command in their JSON config:
       "command": "npx",
       "args": [
         "-y",
-        "@lit-protocol/keychain@2.4.0",
+        "@lit-protocol/keychain@2.4.1",
         "mcp",
         "/absolute/path/agent-identity.json"
       ]
@@ -277,7 +295,7 @@ Cursor, Windsurf and similar clients take the same command in their JSON config:
 
 Replace `/absolute/path` with paths on the machine running the MCP client. They
 must exist and be readable by its user; client working directories vary. Node 22+
-and npm/npx must be on that client's PATH. The examples pin 2.0.4 for reproducible
+and npm/npx must be on that client's PATH. The examples pin 2.4.1 for reproducible
 installation, not as a claim every production integration passed; review release
 notes and retest before upgrading. A local npm install does not make a bare
 `keychain` command globally available; all CLI examples use npx explicitly.
@@ -306,7 +324,7 @@ Only call `get_secret` if you intend to place plaintext into the model context.
 Tools: `list_secrets` (names, permitted operation and input shape, no values),
 `get_secret`, one tool per catalog action (`stripe_balance`, `openai_chat`,
 `github_read_file`, `slack_post_message`, `supabase_tables`; each takes `name` and,
-where the action declares one, `input`; `list_actions` or `npx @lit-protocol/keychain@2.4.0 actions` shows
+where the action declares one, `input`; `list_actions` or `npx @lit-protocol/keychain@2.4.1 actions` shows
 the current catalog), `list_actions`, and `agent_public_key` (for the owner to
 approve). The server is
 intentionally local rather than hosted: decryption needs the agent's private
@@ -342,7 +360,7 @@ or an unsupported verification environment. Do not disable attestation to get pa
 
 | Artifact       | Shape                                                                                                    |
 | -------------- | -------------------------------------------------------------------------------------------------------- |
-| Agent identity | JSON from `npx @lit-protocol/keychain@2.4.0 init`: `{ v: 2, privateKey: <64 hex>, publicKey: <64 hex> }` |
+| Agent identity | JSON from `npx @lit-protocol/keychain@2.4.1 init`: `{ v: 2, privateKey: <64 hex>, publicKey: <64 hex> }` |
 | Agent config   | JSON `*.keychain.json`: `{ v: 2, litApiUrl, usageApiKey, secrets }`                                      |
 | Usage key      | Opaque Chipotle string (currently 44-character base64). Billing only.                                    |
 | Secret value   | Whatever `get` returns. Never log it.                                                                    |
@@ -394,11 +412,33 @@ one can consume the vault's sponsored execution budget until the owner rotates i
 but cannot decrypt/use a secret denied by its current honest policy. The service
 never supplies master/account-management keys or keys from an unapproved vault.
 
-### Upgrading to 2.4.0
+### Upgrading to 2.4.1
 
 Upgrade SDK clients alongside the service update. Existing credential
-policies stay on their signing release; login, new secrets, owner changes, and 2FA
-approvals select that release. Older SDKs may receive
+policies remain on a compatible signing release; login, new secrets, owner changes,
+and 2FA approvals select an authority that verifies the selected credentials. Older SDKs may receive
 `credentials_release_mismatch` when they select a different credentials
-release. Upgrade the client instead of resetting the owner policy. Cross-release
-credential migration is disabled until it can preserve current-owner authorization.
+release. Upgrade the client instead of resetting the owner policy. The new authority
+verifies pinned predecessor receipts, but credential migration must remain compatible
+with every existing secret; legacy secrets may require the documented cutover first.
+
+### AMD SEV-SNP endpoints
+
+Version 2.4.1 verifies `https://api2.chipotle.litprotocol.com` and
+`https://test2.chipotle.litprotocol.com` using nonce-bound `/attestation/v3`
+evidence, AMD certificate signatures, launch measurements and on-chain governance.
+Node requests pin the attested TLS public key on the connection carrying the
+execution key, enforce the response-size limit while receiving data, and reject
+redirects. A changed TLS key rejects that request and requires fresh verification
+on the next call; an execution is never automatically replayed. Browsers verify
+the evidence and governance but cannot inspect TLS keys; their report explicitly
+says `tlsBinding: "unsupported"`.
+
+The default remains the validated Intel TDX endpoint
+`https://api.chipotle.litprotocol.com`. That endpoint retires December 31, 2026.
+Set `KEYCHAIN_LIT_API_URL=https://api2.chipotle.litprotocol.com` (or the SDK's
+`litApiUrl`) to use AMD after verifying your existing action keys on both hosts.
+An API hostname change does not change the vault's network or registry identity.
+`keychain attest https://api2.chipotle.litprotocol.com` prints the platform report.
+The old `verifyAttestation`/`verifyAttestationV2` exports remain TDX-specific;
+`verifyLitEndpoint` and `LitConnection.attest()` select the verifier for the origin.

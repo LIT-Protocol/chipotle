@@ -69,7 +69,7 @@ import {
 } from "../../protocol/crypto.ts";
 import { jsonFetch, HttpError } from "../../protocol/client-http.ts";
 import {
-  ATTESTED_ORIGINS,
+  ATTESTED_ORIGINS as LEGACY_ATTESTED_ORIGINS,
   AttestationError,
   verifyAttestation,
   verifyAttestationV2,
@@ -84,7 +84,6 @@ export {
   replayEventLog,
   AttestationError,
   CHIPOTLE_ATTESTATION_POLICY,
-  ATTESTED_ORIGINS,
   BASE_PUBLIC_RPC_URLS,
 } from "../../protocol/attestation.ts";
 export type {
@@ -93,6 +92,17 @@ export type {
   AttestationReportV2,
   AttestationErrorCode,
 } from "../../protocol/attestation.ts";
+import {
+  PLATFORM_POLICIES,
+  attestPlatform,
+  TLS_PIN_MISMATCH,
+  type AttestationResult,
+} from "./platform-attestation.ts";
+export type { AttestationResult } from "./platform-attestation.ts";
+export const ATTESTED_ORIGINS: Record<string, AttestationPolicy> = {
+  ...LEGACY_ATTESTED_ORIGINS,
+  ...PLATFORM_POLICIES,
+};
 export { authorizationTypedData } from "../../protocol/identity.ts";
 export { HttpError } from "../../protocol/client-http.ts";
 export {
@@ -296,9 +306,9 @@ function origin(value: string) {
  * governance contracts. Omitted: known Lit origins use their pinned policy and
  * unknown origins (local development, test adapters) are not attested.
  *
- * Connections run the original checks (`verifyAttestation`) for every origin.
- * The stronger v2 checks run only where an application calls
- * `verifyLitEndpoint()` itself.
+ * AMD origins use nonce-bound SEV-SNP verification and TLS-key-pinned Node
+ * requests. Legacy Intel origins retain `verifyAttestation`; their stronger
+ * v2 checks run where an application calls `verifyLitEndpoint()` explicitly.
  */
 export type AttestationOption = AttestationPolicy | false | undefined;
 export type AttestationHooks = {
@@ -330,8 +340,9 @@ const BUILT_IN_ORIGINS: ReadonlySet<string> = new Set(
   Object.keys(ATTESTED_ORIGINS),
 );
 /**
- * Proves `url` (default: the Lit Chipotle API) is a genuine Lit TEE running the
- * governed release, with nothing to configure. It runs every check: Intel quote
+ * Proves `url` is a governed Lit TEE. AMD origins use SEV-SNP evidence, launch
+ * measurements, freshness and TLS binding; return `AttestationResult`.
+ * Legacy Intel origins return `AttestationReportV2` and check: Intel quote
  * signature, event-log replay, measured app identity, KMS-certified boot
  * binding (the endpoint's OS image matches the hardware measurement), KMS
  * identity, a fresh nonce, on-chain governance and, in Node, the TLS
@@ -340,13 +351,12 @@ const BUILT_IN_ORIGINS: ReadonlySet<string> = new Set(
  * Resolves with the verified report or rejects with an `AttestationError`
  * whose `code` says why. There is no partial result.
  *
- * Opt-in: nothing in the SDK calls it. Keychain, Owner, the CLI and MCP keep
- * running the original checks (`verifyAttestation`), so upgrading the package
- * changes nothing until an application calls this.
+ * This helper only verifies an endpoint. AMD SDK connections additionally pin
+ * the verified TLS key on the requests that carry execution credentials.
  *
  * In Node the report's `tlsCertificateSha256` is the certificate the origin
- * served and the enclave holds. Requests are bound to the attested enclave only
- * if the connection that carries them pins that certificate; SDK clients do not.
+ * served and the enclave holds. For legacy Intel connections this standalone
+ * observation does not pin later requests; AMD connections do pin their TLS key.
  *
  * `rpcUrl` replaces the public Base RPC rotation with your own endpoint;
  * `timeoutMs` bounds each request. Neither changes which checks run.
@@ -354,7 +364,7 @@ const BUILT_IN_ORIGINS: ReadonlySet<string> = new Set(
 export async function verifyLitEndpoint(
   url: string = DEFAULT_LIT_API_URL,
   { rpcUrl, timeoutMs = 30000 }: { rpcUrl?: string; timeoutMs?: number } = {},
-): Promise<AttestationReportV2> {
+): Promise<AttestationReportV2 | AttestationResult> {
   let target: string;
   try {
     target = canonicalOrigin(url);
@@ -370,6 +380,8 @@ export async function verifyLitEndpoint(
       `No attestation policy is built in for ${target}`,
     );
   const policy = rpcUrl ? { ...builtIn, rpcUrl, fallbackRpcUrls: [] } : builtIn;
+  if (PLATFORM_POLICIES[target])
+    return (await attestPlatform(target, policy, timeoutMs)).report;
   return verifyAttestationV2(target, policy, {
     timeoutMs,
     tlsCertificateSha256: await observeCertificate(target, timeoutMs),
@@ -421,7 +433,8 @@ export class LitConnection {
   private readonly keys = new Map<string, string>();
   readonly attestationPolicy: AttestationPolicy | undefined;
   private attestationHooks: AttestationHooks = {};
-  private attested: Promise<AttestationReport> | undefined;
+  private attested: Promise<AttestationReport | AttestationResult> | undefined;
+  private transport: typeof fetch | undefined;
   private attestedAt = 0;
   constructor(
     url = DEFAULT_LIT_API_URL,
@@ -430,7 +443,7 @@ export class LitConnection {
     attestation: AttestationOption = undefined,
     hooks: AttestationHooks = {},
   ) {
-    this.url = origin(url);
+    this.url = canonicalOrigin(origin(url));
     this.attestationPolicy =
       attestation === false
         ? undefined
@@ -442,12 +455,22 @@ export class LitConnection {
    * result is cached per connection and refreshed after `maxAgeMs`. Throws (and
    * leaves the connection unusable for that call) if any check fails.
    */
-  async attest(): Promise<AttestationReport | undefined> {
+  async attest(): Promise<AttestationReport | AttestationResult | undefined> {
     if (!this.attestationPolicy) return undefined;
     const maxAge = this.attestationHooks.maxAgeMs ?? 3600000;
     if (!this.attested || Date.now() - this.attestedAt > maxAge) {
       this.attestedAt = Date.now();
+      this.transport = undefined;
       this.attested = (async () => {
+        if (PLATFORM_POLICIES[this.url]) {
+          const verified = await attestPlatform(
+            this.url,
+            this.attestationPolicy!,
+            this.timeoutMs,
+          );
+          this.transport = verified.transport;
+          return verified.report;
+        }
         const tlsCertificateSha256 =
           this.attestationHooks.tlsCertificateSha256 ??
           (await peerCertificateSha256(this.url, this.timeoutMs));
@@ -518,6 +541,19 @@ export class LitConnection {
       "A scoped Chipotle usage key is required",
     );
     await this.attest();
+    // Concurrent refresh/invalidation may clear the shared transport. Snapshot
+    // once and fail closed; undefined must never become global fetch in Node.
+    const transport = this.transport;
+    if (
+      this.attestationPolicy &&
+      PLATFORM_POLICIES[this.url] &&
+      typeof process !== "undefined" &&
+      process.versions?.node
+    )
+      requireThat(
+        transport !== undefined,
+        "Attestation: pinned transport invalidated; retry verification",
+      );
     const result = await jsonFetch(
       `${this.url}/core/v1/lit_action`,
       {
@@ -529,7 +565,20 @@ export class LitConnection {
         },
       },
       this.timeoutMs,
+      1024 * 1024,
+      transport,
     ).catch((error: unknown) => {
+      if (
+        error &&
+        typeof error === "object" &&
+        "code" in error &&
+        error.code === TLS_PIN_MISMATCH
+      ) {
+        // The handshake rejected the request before sending credentials. Require
+        // fresh evidence on the next call; never replay an ambiguous execution.
+        this.attested = undefined;
+        this.transport = undefined;
+      }
       // Chipotle answers 401 when the scoped execution key no longer resolves,
       // which for an agent almost always means the owner replaced it. Keep the
       // HttpError type and status: login() retries 401/403 for fresh keys.
@@ -648,8 +697,8 @@ export class OwnerClient {
   }
   /**
    * Authority releases are versioned. Secrets pin the release that approved them,
-   * so approvals for an existing secret run that exact release. New objects use
-   * the credentials signing release, or the client default for a fresh vault.
+   * so approvals for an existing secret run that exact release. New secrets use
+   * the current release, which verifies explicitly pinned predecessor credentials.
    */
   private async authorityTemplate(authorityCid?: string): Promise<Template> {
     if (authorityCid !== undefined)
@@ -784,18 +833,13 @@ export class OwnerClient {
     );
     requireThat(document.kind === "login" && document.vaultId === this.vaultId);
     this.progress?.("Verifying owner authorization…");
-    // Existing credentials select the release that can verify current owners.
-    // Select the release associated with the current credentials.
+    // The current release authenticates explicitly pinned predecessor receipts.
+    // Bootstrap must not spend sponsored discovery calls merely to select a key.
     const credentials = await this.credentialsPolicy();
-    // Bootstrap has no execution key for direct Lit discovery yet. Use only a
-    // locally trusted template selected by the challenge, then authenticate both
-    // receipts directly once the execution key is available.
-    const credentialCid = credentials
-      ? this.lit.usageApiKey
+    const credentialCid =
+      credentials && this.lit.usageApiKey
         ? await this.verifyByAnyAuthority(credentials)
-        : recorded
-      : undefined;
-    if (credentials) requireThat(typeof credentialCid === "string");
+        : undefined;
     let template = await this.authorityTemplate(credentialCid);
     let authorization: Signed<Document>;
     try {
@@ -862,15 +906,7 @@ export class OwnerClient {
         ),
         this.vaultId,
       );
-      if (credentials) {
-        verifyReceipt(
-          credentials,
-          await this.lit.publicKey(
-            await actionCid(this.authority, template.code),
-          ),
-          this.vaultId,
-        );
-      }
+      if (credentials) await this.verifyByAnyAuthority(credentials);
       if (this.googleApproval) {
         const { approval } = this.googleApproval;
         requireThat(approval.payload.vaultId === this.vaultId);
@@ -907,9 +943,7 @@ export class OwnerClient {
       network: this.authority.network,
       registry: this.authority.registry,
       vaultId: this.vaultId,
-      authorityCid:
-        (await this.credentialState())?.cid ??
-        (await this.currentAuthorityCid()),
+      authorityCid: await this.currentAuthorityCid(),
       secretId: randomId(),
       release,
     };
@@ -998,7 +1032,7 @@ export class OwnerClient {
   }
   /**
    * Re-signs the policy. `days` sets a new expiry that many days from now
-   * (default 30); `null` removes the expiry so the policy lasts until the owner
+   * (omitting it preserves the current expiry); `null` removes the expiry so the policy lasts until the owner
    * revokes or disables it. Secrets pinned to an older release still cap
    * lifetimes at 90 days (see `policyLifetimeCapDays`). `preserveExpiry` keeps
    * the exact existing expiry (including null) and cannot be combined with `days`.
@@ -1022,12 +1056,33 @@ export class OwnerClient {
           Number.isSafeInteger(now + days * 86400)),
     );
     requireThat(!(changes.preserveExpiry && changes.days !== undefined));
-    const expiresAt = changes.preserveExpiry
-      ? old.expiresAt
-      : days === null
-        ? null
-        : now + days * 86400;
-    requireThat(expiresAt === null || expiresAt > now);
+    let expiresAt =
+      changes.days === undefined || changes.preserveExpiry
+        ? old.expiresAt
+        : days === null
+          ? null
+          : now + days * 86400;
+    let disabled = changes.disabled ?? old.disabled;
+    if (expiresAt !== null && expiresAt <= now) {
+      // An expired policy already denies every agent, and the authority only
+      // signs a policy that has not expired. Removing access must still work,
+      // without quietly switching the remaining agents back on: the revised
+      // policy is signed disabled, with the shortest lifetime that can be
+      // signed. Anything that would grant access needs an explicit renewal.
+      const same = (a: Grant, b: Grant) =>
+        JSON.stringify(a) === JSON.stringify(b);
+      const onlyRemoves =
+        changes.disabled !== false &&
+        (changes.grants ?? old.grants).every((grant) =>
+          old.grants.some((existing) => same(existing, grant)),
+        );
+      requireThat(
+        onlyRemoves,
+        "This policy is expired and already denies agent access. Choose an explicit expiry renewal before editing it.",
+      );
+      disabled = true;
+      expiresAt = now + 3600;
+    }
     const cap = await this.policyLifetimeCapDays(bundle);
     if (cap !== null && (expiresAt === null || expiresAt > now + cap * 86400))
       throw new Error(
@@ -1040,7 +1095,7 @@ export class OwnerClient {
       notBefore: now,
       expiresAt,
       grants: changes.grants ?? old.grants,
-      disabled: changes.disabled ?? old.disabled,
+      disabled,
     });
     const signed = await this.authorize(
       policy,
@@ -1136,7 +1191,7 @@ export class OwnerClient {
     return this.api("/api/security");
   }
   private async securityApproval(
-    operation: "setup" | "disable" | "regenerate",
+    operation: "setup" | "disable" | "regenerate" | "delete_account",
   ) {
     const { authorityCid, ...document } = await this.api(
       "/api/security/challenge",
@@ -1170,6 +1225,22 @@ export class OwnerClient {
       "/api/security/totp/regenerate",
       post({ authorization: await this.securityApproval("regenerate"), code }),
     );
+  }
+  /**
+   * Permanently deletes this vault: every secret, permission, sign-in method
+   * and activity entry. Needs a fresh owner approval, and a current
+   * authenticator or recovery code when two-factor login is enabled.
+   */
+  async deleteVault(code?: string): Promise<void> {
+    await this.api(
+      "/api/account/delete",
+      post({
+        confirmVaultId: this.vaultId,
+        authorization: await this.securityApproval("delete_account"),
+        ...(code ? { code } : {}),
+      }),
+    );
+    this.lit.usageApiKey = undefined;
   }
   async getCredentials(): Promise<Signed<Credentials> | null> {
     return (await this.credentialState())?.signed ?? null;
@@ -1206,9 +1277,18 @@ export class OwnerClient {
     throw new Error("Receipt was not issued by a known authority release");
   }
   async updateCredentials(owners: Authority["owner"][]) {
-    const credentials = await this.credentialState();
-    const previous = credentials?.signed.document;
-    const cid = credentials?.cid;
+    const previousSigned = await this.getCredentials();
+    const previous = previousSigned?.document;
+    const currentCid = await this.currentAuthorityCid();
+    const secrets = await this.listSecrets();
+    const legacy = secrets.find((secret) => secret.authorityCid !== currentCid);
+    // Keep the credential signer compatible with existing secret actions. The
+    // API independently checks every stored secret under the vault lock.
+    const credentialCid = legacy
+      ? previousSigned
+        ? await this.verifyByAnyAuthority(previousSigned)
+        : (legacy.authorityCid ?? currentCid)
+      : currentCid;
     const now = nowSeconds();
     const signed = await this.authorize(
       {
@@ -1222,7 +1302,7 @@ export class OwnerClient {
         notBefore: now,
         expiresAt: null,
       },
-      cid,
+      credentialCid,
     );
     await this.api("/api/credentials", { ...post(signed), method: "PUT" });
   }

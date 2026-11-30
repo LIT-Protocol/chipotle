@@ -60,13 +60,18 @@ pub struct Identity {
 pub struct Proof {
     challenge: Value,
     signature: String,
+    /// Vaults this agent has chosen to trust. Absent means a client from before
+    /// vault acceptance existed, which is told to update rather than served an
+    /// empty (or unfiltered) answer.
+    #[serde(default, rename = "allowedVaultIds")]
+    allowed_vault_ids: Option<Vec<String>>,
 }
 
 #[post("/api/agents/challenge", format = "json", data = "<body>")]
 pub async fn challenge(
     _origin: SameOrigin,
     peer: billing::Peer,
-    body: Json<Identity>,
+    body: crate::api::PrivateJson<Identity>,
     cfg: &State<Config>,
     pool: &State<PgPool>,
 ) -> ApiResult<Value> {
@@ -75,7 +80,13 @@ pub async fn challenge(
     }
     // Global first bounds the number of attacker-selected peer/key budget rows.
     billing::reserve(pool, "agent-challenge-global", 60, 10000).await?;
-    billing::reserve(pool, &format!("agent-challenge-peer:{}", peer.0), 60, 600).await?;
+    billing::reserve(
+        pool,
+        &format!("agent-challenge-peer:{}", peer.0),
+        60,
+        cfg.peer_limit(600),
+    )
+    .await?;
     sqlx::query("DELETE FROM kc_agent_challenges WHERE expires_at<=now()")
         .execute(pool.inner())
         .await
@@ -130,13 +141,19 @@ pub fn active_grant(
 pub async fn discover(
     _origin: SameOrigin,
     peer: billing::Peer,
-    body: Json<Proof>,
+    body: crate::api::PrivateJson<Proof>,
     cfg: &State<Config>,
     pool: &State<PgPool>,
     lit: &State<Chipotle>,
 ) -> ApiResult<Value> {
     billing::reserve(pool, "agent-discovery-global", 60, 10000).await?;
-    billing::reserve(pool, &format!("agent-discovery-peer:{}", peer.0), 60, 600).await?;
+    billing::reserve(
+        pool,
+        &format!("agent-discovery-peer:{}", peer.0),
+        60,
+        cfg.peer_limit(600),
+    )
+    .await?;
     verify_proof(
         &body.challenge,
         &body.signature,
@@ -157,11 +174,19 @@ pub async fn discover(
         return Err(api::denied("used or expired"));
     }
     let agent = field(&body.challenge, "agentPublicKey").map_err(api::denied)?;
-    let rows: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('manifest',s.manifest,'envelope',e.signed,'policy',p.signed) FROM kc_secrets s JOIN kc_envelopes e ON e.secret_id=s.id AND e.version=s.current_version JOIN kc_registry r ON r.scope='secret:'||s.id JOIN kc_policies p ON p.hash=r.policy_hash WHERE NOT s.archived AND p.signed->'document'->'grants' @> $1 ORDER BY s.id LIMIT 1001")
-        .bind(json!([{"agentPublicKey":agent}])).fetch_all(pool.inner()).await.map_err(api::internal)?;
-    if rows.len() > 1000 {
-        return Err(api::err(Status::Conflict, "discovery_limit_exceeded"));
+    // Grants are only ever returned from vaults the agent itself named, so a
+    // stranger's vault cannot push secrets (or their names) at an agent.
+    let Some(allowed_vault_ids) = &body.allowed_vault_ids else {
+        return Err(api::err(
+            Status::UpgradeRequired,
+            "update_keychain_client_then_trust_vault",
+        ));
+    };
+    if allowed_vault_ids.len() > 100 || allowed_vault_ids.iter().any(|id| !valid_hex(id, 32)) {
+        return Err(api::invalid("vault allowlist"));
     }
+    let rows: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('manifest',s.manifest,'envelope',e.signed,'policy',p.signed) FROM kc_secrets s JOIN kc_envelopes e ON e.secret_id=s.id AND e.version=s.current_version JOIN kc_registry r ON r.scope='secret:'||s.id JOIN kc_policies p ON p.hash=r.policy_hash WHERE s.vault_id = ANY($2) AND NOT s.archived AND p.signed->'document'->'grants' @> $1 ORDER BY s.id")
+        .bind(json!([{"agentPublicKey":agent}])).bind(allowed_vault_ids).fetch_all(pool.inner()).await.map_err(api::internal)?;
     // Each secret stands alone: a vault whose execution key is missing or mid
     // rotation, or whose authority/receipts fail to verify, is withheld from this
     // response without hiding every other vault's approvals from the agent.
@@ -233,6 +258,9 @@ pub async fn discover(
         let Some(usage_key) = usage_key else {
             continue;
         };
+        if secrets.len() >= 1000 {
+            return Err(api::err(Status::Conflict, "discovery_limit_exceeded"));
+        }
         secrets.push(json!({"name":envelope["metadata"]["name"],"manifest":manifest,"actionCid":bundle.manifest.document["actionCid"],"usageApiKey":usage_key}));
     }
     Ok(Json(json!({"v":2,"secrets":secrets})))

@@ -149,20 +149,87 @@ pub(crate) async fn lock_vault(
         .map_err(api::internal)?;
     Ok(())
 }
+/// A request guard authenticates before entering the route. Recheck under the
+/// vault lock so a queued mutation cannot outlive logout or credential removal.
+pub(crate) async fn lock_session(
+    tx: &mut Transaction<'_, Postgres>,
+    session: &Session,
+) -> Result<(), ApiError> {
+    lock_vault(tx, &session.vault_id).await?;
+    let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM kc_sessions WHERE vault_id=$1 AND token_hash=$2 AND expires_at>now())")
+        .bind(&session.vault_id).bind(&session.token_hash).fetch_one(&mut **tx).await.map_err(api::internal)?;
+    if !active {
+        return Err(api::err(Status::Unauthorized, "session_revoked"));
+    }
+    Ok(())
+}
+
+// The signing release must authenticate the exact current credential record
+// using its reviewed own-key/predecessor compatibility set.
+pub(crate) async fn check_current_credentials(
+    tx: &mut Transaction<'_, Postgres>,
+    vault: &str,
+    keys: &[String],
+) -> Result<(), ApiError> {
+    let current: Option<Value> = sqlx::query_scalar("SELECT p.signed FROM kc_registry r JOIN kc_policies p ON p.hash=r.policy_hash WHERE r.scope=$1")
+        .bind(format!("credentials:{vault}")).fetch_optional(&mut **tx).await.map_err(api::internal)?;
+    if let Some(current) = current {
+        let signed: Signed = serde_json::from_value(current).map_err(api::internal)?;
+        if !keys
+            .iter()
+            .any(|key| crypto::verify_signed(&signed, key, vault).is_ok())
+        {
+            return Err(api::err(Status::Forbidden, "credentials_release_mismatch"));
+        }
+    }
+    Ok(())
+}
+
 #[put("/api/credentials", format = "json", data = "<body>")]
 pub async fn update_credentials(
     _origin: SameOrigin,
     session: Session,
-    body: Json<Signed>,
+    body: crate::api::PrivateJson<Signed>,
     pool: &State<PgPool>,
     lit: &State<Chipotle>,
 ) -> ApiResult<Value> {
-    // A replacement must be approved by the release verifying the current owners.
+    let _remote_work = crate::db::remote_work().await?;
+    // Reject releases that cannot verify the currently selected credentials.
     let (cid, key) = authority::verify_any(pool, lit, &session.vault_id, &body).await?;
     validate_policy(&body, &session.vault_id, &key, None, false).map_err(api::denied)?;
+    let descriptor = authority::vault_authority(pool, &session.vault_id).await?;
+    let keys = authority::credential_keys(lit, &descriptor, &cid, &key).await?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
-    lock_vault(&mut tx, &session.vault_id).await?;
-    authority::require_current_credentials(&mut tx, &session.vault_id, &key).await?;
+    lock_session(&mut tx, &session).await?;
+    check_current_credentials(&mut tx, &session.vault_id, &keys).await?;
+    let root = serde_json::to_value(&descriptor.owner).map_err(api::internal)?;
+    if !body.document["owners"]
+        .as_array()
+        .is_some_and(|owners| owners.contains(&root))
+    {
+        let safe_cid =
+            actions::cid(&actions::authority_source(&descriptor).map_err(api::internal)?);
+        let legacy: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM kc_secrets WHERE vault_id=$1 AND manifest->'document'->'manifest'->>'authorityCid' <> $2)")
+            .bind(&session.vault_id).bind(&safe_cid).fetch_one(&mut *tx).await.map_err(api::internal)?;
+        if cid != safe_cid || legacy {
+            return Err(api::err(
+                Status::Conflict,
+                "root_owner_removal_requires_migration",
+            ));
+        }
+    }
+    // Adding a backup owner must not make existing secrets unmanageable either.
+    // Every secret's reader release must understand the newly signed credentials.
+    let readers: Vec<String> = sqlx::query_scalar("SELECT DISTINCT manifest->'document'->'manifest'->>'authorityCid' FROM kc_secrets WHERE vault_id=$1")
+        .bind(&session.vault_id).fetch_all(&mut *tx).await.map_err(api::internal)?;
+    for reader in readers {
+        if !authority::can_verify_credentials(&descriptor, &reader, &cid)? {
+            return Err(api::err(
+                Status::Conflict,
+                "credential_release_migration_required",
+            ));
+        }
+    }
     authority::ensure_granted(&mut tx, lit, &session.vault_id, &cid).await?;
     commit_policy(
         &mut tx,
@@ -172,15 +239,20 @@ pub async fn update_credentials(
         false,
     )
     .await?;
-    // Session cookies are not owner authority, but end existing metadata sessions after recovery changes.
-    sqlx::query("DELETE FROM kc_sessions WHERE vault_id=$1")
+    // Invalidate both unclaimed and already-claimed login challenges. An old
+    // login receipt under the same authority key must not survive owner removal.
+    sqlx::query("DELETE FROM kc_challenges WHERE vault_id=$1")
         .bind(&session.vault_id)
         .execute(&mut *tx)
         .await
         .map_err(api::internal)?;
-    // Invalidate outstanding owner approvals too: a receipt minted before this
-    // replacement must not create a session after the old sessions were deleted.
-    sqlx::query("DELETE FROM kc_challenges WHERE vault_id=$1")
+    sqlx::query("UPDATE kc_vaults SET session_epoch=session_epoch+1 WHERE id=$1")
+        .bind(&session.vault_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(api::internal)?;
+    // Session cookies are not owner authority, but end existing metadata sessions after recovery changes.
+    sqlx::query("DELETE FROM kc_sessions WHERE vault_id=$1")
         .bind(&session.vault_id)
         .execute(&mut *tx)
         .await
@@ -277,8 +349,11 @@ async fn write_secret(
     cfg: &Config,
     restoring: bool,
 ) -> ApiResult<Value> {
+    let _remote_work = crate::db::remote_work().await?;
     let manifest = parse_manifest(&body).map_err(api::invalid)?;
     let key = authority::key_for(pool, lit, &session.vault_id, &manifest.authority_cid).await?;
+    let descriptor = authority::vault_authority(pool, &session.vault_id).await?;
+    let keys = authority::credential_keys(lit, &descriptor, &manifest.authority_cid, &key).await?;
     let checked = validate_write(&body, &session.vault_id, &key, cfg, restoring, !restoring)
         .map_err(api::denied)?;
     if !restoring && checked.version != 1 {
@@ -292,7 +367,8 @@ async fn write_secret(
         return Err(api::err(Status::BadRequest, "release_deprecated"));
     }
     let mut tx = pool.begin().await.map_err(api::internal)?;
-    lock_vault(&mut tx, &session.vault_id).await?;
+    lock_session(&mut tx, session).await?;
+    check_current_credentials(&mut tx, &session.vault_id, &keys).await?;
     authority::ensure_granted(
         &mut tx,
         lit,
@@ -367,7 +443,7 @@ async fn write_secret(
 pub async fn create(
     _origin: SameOrigin,
     session: Session,
-    body: Json<SecretWrite>,
+    body: crate::api::PrivateJson<SecretWrite>,
     pool: &State<PgPool>,
     lit: &State<Chipotle>,
     cfg: &State<Config>,
@@ -378,7 +454,7 @@ pub async fn create(
 pub async fn restore(
     _origin: SameOrigin,
     session: Session,
-    body: Json<SecretWrite>,
+    body: crate::api::PrivateJson<SecretWrite>,
     pool: &State<PgPool>,
     lit: &State<Chipotle>,
     cfg: &State<Config>,
@@ -390,7 +466,7 @@ pub async fn list(session: Session, after: Option<&str>, pool: &State<PgPool>) -
     if after.is_some_and(|cursor| !valid_hex(cursor, 32)) {
         return Err(api::err(Status::BadRequest, "invalid_cursor"));
     }
-    let mut rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('secretId',s.id,'name',s.name,'actionCid',s.action_cid,'version',s.current_version,'release',s.manifest->'document'->'manifest'->'release','disabled',p.signed->'document'->'disabled','expiresAt',p.signed->'document'->'expiresAt','agentCount',jsonb_array_length(p.signed->'document'->'grants'),'agents',p.signed->'document'->'grants') FROM kc_secrets s JOIN kc_registry r ON r.scope='secret:'||s.id JOIN kc_policies p ON p.hash=r.policy_hash WHERE s.vault_id=$1 AND s.id>$2 ORDER BY s.id LIMIT 201")
+    let mut rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('secretId',s.id,'name',s.name,'actionCid',s.action_cid,'authorityCid',s.manifest->'document'->'manifest'->'authorityCid','version',s.current_version,'release',s.manifest->'document'->'manifest'->'release','disabled',p.signed->'document'->'disabled','expiresAt',p.signed->'document'->'expiresAt','agentCount',jsonb_array_length(p.signed->'document'->'grants'),'agents',p.signed->'document'->'grants') FROM kc_secrets s JOIN kc_registry r ON r.scope='secret:'||s.id JOIN kc_policies p ON p.hash=r.policy_hash WHERE s.vault_id=$1 AND s.id>$2 ORDER BY s.id LIMIT 201")
         .bind(&session.vault_id).bind(after.unwrap_or("")).fetch_all(pool.inner()).await.map_err(api::internal)?;
     let next = if rows.len() > 200 {
         rows.pop();
@@ -418,10 +494,11 @@ pub async fn update_policy(
     _origin: SameOrigin,
     session: Session,
     secret: &str,
-    body: Json<Signed>,
+    body: crate::api::PrivateJson<Signed>,
     pool: &State<PgPool>,
     lit: &State<Chipotle>,
 ) -> ApiResult<Value> {
+    let _remote_work = crate::db::remote_work().await?;
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT action_cid,manifest->'document'->'manifest'->>'authorityCid' FROM kc_secrets WHERE id=$1 AND vault_id=$2",
     )
@@ -434,10 +511,13 @@ pub async fn update_policy(
     // Policies are approved by the authority release the secret pins, since only
     // that release's key is what the secret action itself verifies.
     let key = authority::key_for(pool, lit, &session.vault_id, &authority_cid).await?;
+    let descriptor = authority::vault_authority(pool, &session.vault_id).await?;
+    let keys = authority::credential_keys(lit, &descriptor, &authority_cid, &key).await?;
     validate_policy(&body, &session.vault_id, &key, Some((secret, &cid)), false)
         .map_err(api::denied)?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
-    lock_vault(&mut tx, &session.vault_id).await?;
+    lock_session(&mut tx, &session).await?;
+    check_current_credentials(&mut tx, &session.vault_id, &keys).await?;
     commit_policy(
         &mut tx,
         &session.vault_id,
@@ -470,7 +550,7 @@ pub async fn delete_secret(
         return Err(api::err(Status::BadRequest, "invalid_id"));
     }
     let mut tx = pool.begin().await.map_err(api::internal)?;
-    lock_vault(&mut tx, &session.vault_id).await?;
+    lock_session(&mut tx, &session).await?;
     let owned: Option<String> =
         sqlx::query_scalar("SELECT id FROM kc_secrets WHERE id=$1 AND vault_id=$2 FOR UPDATE")
             .bind(secret)
@@ -523,20 +603,24 @@ pub async fn rotate(
     _origin: SameOrigin,
     session: Session,
     secret: &str,
-    body: Json<SecretWrite>,
+    body: crate::api::PrivateJson<SecretWrite>,
     pool: &State<PgPool>,
     lit: &State<Chipotle>,
     cfg: &State<Config>,
 ) -> ApiResult<Value> {
+    let _remote_work = crate::db::remote_work().await?;
     let manifest = parse_manifest(&body).map_err(api::invalid)?;
     let key = authority::key_for(pool, lit, &session.vault_id, &manifest.authority_cid).await?;
+    let descriptor = authority::vault_authority(pool, &session.vault_id).await?;
+    let keys = authority::credential_keys(lit, &descriptor, &manifest.authority_cid, &key).await?;
     let checked =
         validate_write(&body, &session.vault_id, &key, cfg, false, false).map_err(api::denied)?;
     if checked.manifest.secret_id != secret {
         return Err(api::err(Status::Forbidden, "wrong_secret"));
     }
     let mut tx = pool.begin().await.map_err(api::internal)?;
-    lock_vault(&mut tx, &session.vault_id).await?;
+    lock_session(&mut tx, &session).await?;
+    check_current_credentials(&mut tx, &session.vault_id, &keys).await?;
     let old: Option<(i64, String)> = sqlx::query_as(
         "SELECT current_version,action_cid FROM kc_secrets WHERE id=$1 AND vault_id=$2 FOR UPDATE",
     )
@@ -608,24 +692,66 @@ pub struct CredentialBackup {
 pub async fn restore_credentials(
     _origin: SameOrigin,
     peer: billing::Peer,
-    body: Json<CredentialBackup>,
+    body: crate::api::PrivateJson<CredentialBackup>,
     pool: &State<PgPool>,
     cfg: &State<Config>,
     lit: &State<Chipotle>,
 ) -> ApiResult<Value> {
     body.authority.validate(cfg).map_err(api::invalid)?;
     billing::reserve(pool, "challenge-global", 3600, 10000).await?;
-    billing::reserve(pool, &format!("challenge:{}", peer.0), 3600, 100).await?;
+    billing::reserve(
+        pool,
+        &format!("challenge:{}", peer.0),
+        3600,
+        cfg.peer_limit(100),
+    )
+    .await?;
     let vault = body.authority.vault_id().map_err(api::invalid)?;
+    billing::reserve_key_lookups(pool, cfg, lit, &peer, &vault, &body.authority).await?;
+
     let (cid, key) =
         authority::verify_with(lit, &body.authority, &vault, &body.credentials).await?;
     validate_policy(&body.credentials, &vault, &key, None, false).map_err(api::denied)?;
+    // Only an authentic owner record reaches the remote-work gate.
+    let _remote_work = crate::db::remote_work().await?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(&vault)
+        .execute(&mut *tx)
+        .await
+        .map_err(api::internal)?;
+    let deleting: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM kc_vault_deletions WHERE vault_id=$1)")
+            .bind(&vault)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(api::internal)?;
+    if deleting {
+        return Err(api::err(Status::Conflict, "account_deletion_pending"));
+    }
+    // After an account deletion only the owner set in force at deletion may be
+    // restored. Any older signed record would re-admit owners since removed.
+    let tombstone: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT credentials_hash FROM kc_vault_tombstones WHERE vault_id=$1")
+            .bind(&vault)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(api::internal)?;
+    if let Some((expected,)) = tombstone {
+        let offered = crypto::digest(&body.credentials.document).map_err(api::invalid)?;
+        if expected.as_deref() != Some(offered.as_str()) {
+            return Err(api::err(
+                Status::Conflict,
+                "account_deleted_restore_owner_backup",
+            ));
+        }
+    }
+
     let inserted = sqlx::query("INSERT INTO kc_vaults(id,authority,authority_cid) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING")
         .bind(&vault).bind(serde_json::to_value(&body.authority).map_err(api::invalid)?).bind(&cid)
         .execute(&mut *tx).await.map_err(api::internal)?.rows_affected();
-    authority::ensure_granted(&mut tx, lit, &vault, &cid).await?;
     if inserted == 1 {
+        authority::ensure_granted(&mut tx, lit, &vault, &cid).await?;
         commit_policy(
             &mut tx,
             &vault,
@@ -637,4 +763,52 @@ pub async fn restore_credentials(
     }
     tx.commit().await.map_err(api::internal)?;
     Ok(Json(json!({"restored":inserted == 1})))
+}
+
+#[cfg(test)]
+mod session_revocation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_session_guard_cannot_mutate_after_session_revocation() {
+        let Ok(database) = std::env::var("KEYCHAIN_TEST_DATABASE_URL") else {
+            return;
+        };
+        let url = reqwest::Url::parse(&database).unwrap();
+        assert!(
+            matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+                && url.path().contains("test")
+        );
+        let pool = PgPool::connect(&database).await.unwrap();
+        let vault = crypto::random_token();
+        let token = crypto::random_token();
+        sqlx::query("INSERT INTO kc_vaults(id,authority,authority_cid) VALUES($1,'{}','test')")
+            .bind(&vault)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO kc_sessions(token_hash,vault_id,expires_at) VALUES($1,$2,now()+interval '1 hour')").bind(&token).bind(&vault).execute(&pool).await.unwrap();
+        // Represents a request whose guard succeeded before it waited for the
+        // vault lock held by credential replacement or logout-everywhere.
+        let stale = Session {
+            vault_id: vault.clone(),
+            token_hash: token,
+        };
+        sqlx::query("DELETE FROM kc_sessions WHERE vault_id=$1")
+            .bind(&vault)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(
+            lock_session(&mut tx, &stale).await.unwrap_err().0,
+            Status::Unauthorized
+        );
+        tx.rollback().await.unwrap();
+        sqlx::query("DELETE FROM kc_vaults WHERE id=$1")
+            .bind(&vault)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 }

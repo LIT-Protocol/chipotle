@@ -66,6 +66,10 @@ impl Chipotle {
         }
         serde_json::from_slice(&body).context("invalid Lit response")
     }
+    /// Whether a key lookup for this CID would be served without executing on Lit.
+    pub fn key_cached(&self, cid: &str) -> bool {
+        self.keys.contains_key(cid)
+    }
     pub async fn public_key(&self, cid: &str) -> Result<String> {
         if !valid_cid(cid) {
             bail!("invalid CID");

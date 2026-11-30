@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile, rename, stat } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import {
   Keychain,
@@ -13,6 +13,8 @@ const [command, ...args] = process.argv.slice(2);
 const usage =
   "Usage:\n" +
   "  keychain init <identity-file>\n" +
+  "  keychain trust <identity-file> <vault-id>\n" +
+  "  keychain untrust <identity-file> <vault-id>\n" +
   "  keychain list <identity-file>\n" +
   "  keychain get <identity-file> [config-file] <secret-name-or-id>\n" +
   "  keychain use <identity-file> [config-file] <secret-name> [json-input]\n" +
@@ -22,6 +24,8 @@ const usage =
   "  keychain attest [lit-api-url]\n" +
   "\n" +
   "identity-file: JSON from `keychain init` ({ v, privateKey, publicKey }); keep private.\n" +
+  "trust accepts an owner's vault (its ID is shown in the Keychain app). Secrets are only ever\n" +
+  "  discovered from trusted vaults; never trust a vault ID you did not get from its owner.\n" +
   "config-file: optional legacy snapshot. Omit for live discovery; KEYCHAIN_SERVICE_URL selects the service.\n" +
   "KEYCHAIN_LIT_API_URL selects a separately trusted Lit endpoint; discovery cannot change it.\n" +
   "use runs the secret's catalog action inside Lit (never revealing the value); actions lists the catalog.\n" +
@@ -34,18 +38,32 @@ const usage =
   "KEYCHAIN_SKIP_ATTESTATION=1 disables the TEE attestation check (development only).\n";
 /** The pinned policy for `litApiUrl`, with the RPC replaced when the operator supplies one. */
 const attestationPolicy = (litApiUrl) => {
-  const policy = ATTESTED_ORIGINS[new URL(litApiUrl).origin];
+  const origin = new URL(litApiUrl);
+  origin.hostname = origin.hostname.replace(/\.+$/, "");
+  const policy = ATTESTED_ORIGINS[origin.origin];
   const rpcUrl = process.env.KEYCHAIN_BASE_RPC_URL;
   if (!policy || !rpcUrl) return policy;
   return { ...policy, rpcUrl, fallbackRpcUrls: [] };
 };
-const attestationOptions = async (litApiUrl) =>
-  process.env.KEYCHAIN_SKIP_ATTESTATION === "1"
-    ? { attestation: false }
-    : {
-        attestation: attestationPolicy(litApiUrl),
-        tlsCertificateSha256: await peerCertificateSha256(litApiUrl),
-      };
+const attestationOptions = async (litApiUrl) => {
+  // Never silent: an unverified endpoint can serve made-up results and learns
+  // the vault's billing key.
+  if (process.env.KEYCHAIN_SKIP_ATTESTATION === "1") {
+    process.stderr.write(
+      "Keychain: WARNING: KEYCHAIN_SKIP_ATTESTATION=1, the Lit endpoint is NOT verified to be a genuine TEE (development only).\n",
+    );
+    return { attestation: false };
+  }
+  const attestation = attestationPolicy(litApiUrl);
+  if (!attestation)
+    process.stderr.write(
+      `Keychain: WARNING: no attestation policy is pinned for ${litApiUrl}; it is NOT verified to be a genuine Lit TEE.\n`,
+    );
+  return {
+    attestation,
+    tlsCertificateSha256: await peerCertificateSha256(litApiUrl),
+  };
+};
 const readJson = async (file) => {
   try {
     return JSON.parse(await readFile(file, "utf8"));
@@ -77,7 +95,37 @@ try {
       throw error;
     }
     process.stdout.write(
-      `Agent public key: ${identity.publicKey}\nPrivate identity saved to ${args[0]}\n`,
+      `Agent public key: ${identity.publicKey}\nPrivate identity saved to ${args[0]}\n` +
+        `Next: give the owner this public key, then accept their vault with\n  keychain trust ${args[0]} <vault-id>\n`,
+    );
+  } else if (["trust", "untrust"].includes(command) && args.length === 2) {
+    const [file, vaultId] = args;
+    if (!/^[0-9a-f]{64}$/.test(vaultId))
+      throw new Error(
+        "A vault ID is 64 lowercase hex characters, shown in the Keychain app",
+      );
+    const identity = await readJson(file);
+    assertAgentIdentity(identity);
+    const current = Array.isArray(identity.allowedVaultIds)
+      ? identity.allowedVaultIds
+      : [];
+    const next =
+      command === "trust"
+        ? [...new Set([...current, vaultId])]
+        : current.filter((id) => id !== vaultId);
+    if (next.length > 100)
+      throw new Error("An agent can trust at most 100 vaults");
+    // Replace atomically and keep the file private: it holds the agent key.
+    const mode = (await stat(file)).mode & 0o777;
+    const temporary = `${file}.${process.pid}.tmp`;
+    await writeFile(
+      temporary,
+      JSON.stringify({ ...identity, allowedVaultIds: next }, null, 2) + "\n",
+      { mode: mode & 0o700, flag: "wx" },
+    );
+    await rename(temporary, file);
+    process.stdout.write(
+      `${command === "trust" ? "Trusted" : "Removed"} vault ${vaultId}. This agent now accepts secrets from ${next.length} vault${next.length === 1 ? "" : "s"}.\n`,
     );
   } else if (command === "actions" && args.length === 0) {
     for (const action of Object.values(ACTIONS)) {
@@ -106,6 +154,7 @@ try {
     assertAgentIdentity(identity);
     const litApiUrl = process.env.KEYCHAIN_LIT_API_URL ?? DEFAULT_LIT_API_URL;
     const client = new LiveKeychain(identity.privateKey, {
+      allowedVaultIds: identity.allowedVaultIds ?? [],
       serviceUrl: process.env.KEYCHAIN_SERVICE_URL,
       litApiUrl,
       ...(await attestationOptions(litApiUrl)),
@@ -179,6 +228,7 @@ try {
           ...(await attestationOptions(litApiUrl)),
         })
       : new LiveKeychain(identity.privateKey, {
+          allowedVaultIds: identity.allowedVaultIds ?? [],
           serviceUrl: process.env.KEYCHAIN_SERVICE_URL,
           litApiUrl,
           ...(await attestationOptions(litApiUrl)),
@@ -194,14 +244,14 @@ try {
       client.destroy();
     }
   } else if (command === "attest" && args.length <= 1) {
-    const { verifyAttestation, DEFAULT_LIT_API_URL } =
+    const { LitConnection, DEFAULT_LIT_API_URL } =
       await import("@lit-protocol/keychain");
     const url = args[0] ?? DEFAULT_LIT_API_URL;
     const policy = attestationPolicy(url);
     if (!policy) throw new Error(`No attestation policy is pinned for ${url}`);
-    const report = await verifyAttestation(url, policy, {
+    const report = await new LitConnection(url, 30000, undefined, policy, {
       tlsCertificateSha256: await peerCertificateSha256(url),
-    });
+    }).attest();
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");
   } else if (command === "mcp" && args.length >= 1) {
     const { main } = await import("./mcp.mjs");

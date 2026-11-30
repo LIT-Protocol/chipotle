@@ -23,9 +23,15 @@ import {
   digest,
 } from "../../protocol/crypto.ts";
 import { manifestSchema } from "../../protocol/schema.ts";
+import {
+  templateStore,
+  UnsupportedTemplateError,
+} from "../../protocol/actions.ts";
 import { jsonFetch } from "../../protocol/client-http.ts";
 
 export type LiveKeychainOptions = {
+  /** Vault IDs explicitly trusted locally; absent means trust no vaults. */
+  allowedVaultIds?: string[];
   serviceUrl?: string;
   /** A local trust decision, NEVER supplied by discovery. */
   litApiUrl?: string;
@@ -65,6 +71,24 @@ function serviceOrigin(url: string) {
     "Invalid service origin",
   );
   return url;
+}
+
+/**
+ * Thrown before any network call when the agent has not accepted a vault yet.
+ * Discovery only ever returns secrets from vaults the agent names, so an empty
+ * list would otherwise be indistinguishable from "the owner has not approved
+ * this key".
+ */
+export class NoTrustedVaultsError extends Error {
+  constructor() {
+    super(
+      "No trusted vaults. This agent only receives secrets from vaults it has accepted. " +
+        "Ask the owner for their vault ID (shown in the Keychain app), then run " +
+        "`keychain trust <identity-file> <vault-id>`, or pass `allowedVaultIds` to LiveKeychain. " +
+        "Never accept a vault ID you did not get from the owner.",
+    );
+    this.name = "NoTrustedVaultsError";
+  }
 }
 
 /** Live agent client: no per-agent config, inventory cache or mutable Lit trust. */
@@ -107,6 +131,13 @@ export class LiveKeychain {
   }
   private async discover(): Promise<Locator[]> {
     this.active();
+    const allowedVaultIds = [...(this.options.allowedVaultIds ?? [])];
+    requireThat(
+      allowedVaultIds.length <= 100 &&
+        allowedVaultIds.every((id) => /^[0-9a-f]{64}$/.test(id)),
+      "Invalid vault allowlist",
+    );
+    if (allowedVaultIds.length === 0) throw new NoTrustedVaultsError();
     const challenge = await jsonFetch(
       `${this.serviceUrl}/api/agents/challenge`,
       post({ agentPublicKey: this.publicKey }),
@@ -134,7 +165,11 @@ export class LiveKeychain {
     this.active();
     const result = await jsonFetch(
       `${this.serviceUrl}/api/agents/discover`,
-      post({ challenge, signature: signAgent(challenge, this.key) }),
+      post({
+        challenge,
+        signature: signAgent(challenge, this.key),
+        allowedVaultIds,
+      }),
       this.lit.timeoutMs,
     );
     requireThat(
@@ -146,7 +181,17 @@ export class LiveKeychain {
     const seen = new Set<string>();
     const locators: Locator[] = [];
     for (const row of result.secrets) {
-      const manifest = manifestSchema.parse(row.manifest);
+      if (!allowedVaultIds.includes(row?.manifest?.vaultId)) continue;
+      // A secret made with a newer protocol or template needs an SDK upgrade;
+      // it is withheld on its own and every other secret remains usable.
+      const parsed = manifestSchema.safeParse(row.manifest);
+      if (!parsed.success) continue;
+      const manifest = parsed.data;
+      try {
+        actionDefinition(manifest.release);
+      } catch {
+        continue;
+      }
       requireThat(
         manifest.registry === this.serviceUrl &&
           typeof row.actionCid === "string" &&
@@ -154,6 +199,12 @@ export class LiveKeychain {
         "Invalid discovery locator",
       );
       assertUsageApiKey(row.usageApiKey);
+      try {
+        await templateStore.resolve(manifest, row.actionCid);
+      } catch (error) {
+        if (error instanceof UnsupportedTemplateError) continue;
+        throw error;
+      }
       const id = `${manifest.vaultId}/${manifest.secretId}`;
       requireThat(!seen.has(id), "Duplicate discovery locator");
       seen.add(id);
@@ -191,11 +242,19 @@ export class LiveKeychain {
       { cache: "no-store", credentials: "omit" },
       this.lit.timeoutMs,
     );
-    await verifyBundle(
-      bundle,
-      this.connection(locator),
-      locator.manifest.vaultId,
-    );
+    try {
+      await verifyBundle(
+        bundle,
+        this.connection(locator),
+        locator.manifest.vaultId,
+      );
+    } catch (error) {
+      // Approved under an authority release this SDK was not built to trust:
+      // unusable until the SDK is upgraded, without failing unrelated secrets.
+      if (error instanceof UnsupportedTemplateError)
+        return "This secret needs a newer @lit-protocol/keychain release.";
+      throw error;
+    }
     requireThat(
       digest(bundle.manifest.document.manifest) === digest(locator.manifest) &&
         bundle.manifest.document.actionCid === locator.actionCid &&

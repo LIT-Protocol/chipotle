@@ -777,7 +777,7 @@ test(
         );
         return doc;
       };
-      // A genuine same-release receipt issued before owner replacement cannot
+      // A genuine same-release receipt issued before a credential change cannot
       // reopen a session after the replacement invalidates existing sessions.
       const staleLogin = await rootClient.authorize(
         await loginDocument(),
@@ -791,7 +791,7 @@ test(
           vaultId: digest(authority),
           epoch: 1,
           previousHash: null,
-          owners: [ownerFor(current)],
+          owners: [ownerFor(root), ownerFor(current)],
           notBefore: nowSeconds() - 1,
           expiresAt: null,
         },
@@ -819,9 +819,6 @@ test(
         ),
         /credentials_release_mismatch/,
       );
-      await assert.rejects(
-        rootClient.authorize(await loginDocument(), credentialCid),
-      );
       active = "current";
       const client = new OwnerClient(
         authority,
@@ -835,15 +832,12 @@ test(
       );
       assert.equal(recorded, defaultCid);
       assert.notEqual(recorded, credentialCid);
-      // New SDK creation pins both the manifest and its approvals to credentials.
+      // New SDK creation uses the current predecessor-aware release for migration.
       const secret = await client.create(
         "AFTER_RECOVERY",
         "current-owner-secret",
       );
-      assert.equal(
-        secret.manifest.document.manifest.authorityCid,
-        credentialCid,
-      );
+      assert.equal(secret.manifest.document.manifest.authorityCid, defaultCid);
       assert.equal((await client.listSecrets()).length, 1);
       active = "root";
       await assert.rejects(rootClient.listSecrets(), /401/);
@@ -892,8 +886,8 @@ test(
       );
       await client.disableTwoFactor(regenerated.recoveryCodes[0]);
       assert.equal((await client.securityStatus()).enabled, false);
-      // Owner changes also stay on the credentials release with the newest SDK.
-      await client.updateCredentials([ownerFor(current)]);
+      // With only current-release secrets, owner changes can advance credentials.
+      await client.updateCredentials([ownerFor(root), ownerFor(current)]);
       await client.login();
       assert.equal((await client.getCredentials())?.document.epoch, 2);
     } finally {

@@ -1,15 +1,7 @@
 name: Keychain publish
-# Publishes @lit-protocol/keychain to npm when a merge to main carries a version
-# bump in lit-agent-keychain/sdk/package.json. The PR-side check in
-# keychain-ci.yml fails a PR that changes the packed SDK without bumping, so the
-# merge is the release. Unchanged contents or an already-published version are a
-# no-op. See lit-agent-keychain/scripts/publish-sdk.mjs for the decision table.
-#
-# Registry auth, in order of preference:
-#   1. npm trusted publishing (OIDC): configure this repo + workflow file as a
-#      trusted publisher on the npm package; no secret needed.
-#   2. NPM_TOKEN repository secret: a granular access token with read/write on
-#      @lit-protocol/keychain and 2FA bypass enabled.
+# Private main is development only. Publishing occurs only after an explicitly
+# authorized bundled release reaches public main and its protected environment
+# is approved. Bind npm's trusted publisher to the keychain-npm environment.
 on:
   push:
     branches: [main]
@@ -18,60 +10,104 @@ on:
       - '.github/workflows/keychain-publish.yml'
   workflow_dispatch:
 permissions:
-  contents: write # push the keychain-sdk-v<version> tag
-  id-token: write # npm provenance and trusted publishing
+  contents: read
 concurrency:
   group: keychain-publish
   cancel-in-progress: false
 jobs:
-  publish:
+  build:
+    if: github.repository == 'LIT-Protocol/chipotle' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      deployments: read
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
     defaults:
       run:
         working-directory: lit-agent-keychain
-    env:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-      NPM_CONFIG_PROVENANCE: 'true'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Require existing protected release environment
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/environments/keychain-npm" > /tmp/keychain-environment.json
+          jq -e '.deployment_branch_policy.custom_branch_policies == true and any(.protection_rules[]; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length) > 0)' /tmp/keychain-environment.json
+          gh api "repos/$GITHUB_REPOSITORY/environments/keychain-npm/deployment-branch-policies" > /tmp/keychain-branches.json
+          jq -e '(.branch_policies | length) == 1 and .branch_policies[0].name == "main" and .branch_policies[0].type == "branch"' /tmp/keychain-branches.json
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-          cache: npm
-          cache-dependency-path: lit-agent-keychain/package-lock.json
-      - name: npm 11 (trusted publishing needs >= 11.5.1)
-        run: npm install -g npm@11 && npm -v
-      - name: Registry token auth
-        if: env.NPM_TOKEN != ''
+      - run: npm ci --ignore-scripts
+      - name: Build and verify release version without publish credentials
+        run: node scripts/publish-sdk.mjs --check
+      - name: Pack without lifecycle scripts
+        id: pack
         run: |
-          echo "//registry.npmjs.org/:_authToken=\${NPM_TOKEN}" > ~/.npmrc
-          npm whoami --registry https://registry.npmjs.org/
-      - run: npm ci
-      - name: Publish if sdk/package.json is ahead of the registry
-        run: node scripts/publish-sdk.mjs --no-bump
-      - name: Tag the published version
+          mkdir -p release
+          npm pack ./sdk --ignore-scripts --pack-destination release
+          mv release/*.tgz release/keychain.tgz
+          node -e 'const v=require("./sdk/package.json").version; if(!/^\d+\.\d+\.\d+$/.test(v)) throw new Error("Expected stable semver"); require("fs").appendFileSync(process.env.GITHUB_OUTPUT, `version=${v}\n`);'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: keychain-release
+          path: lit-agent-keychain/release/keychain.tgz
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: build
+    if: github.repository == 'LIT-Protocol/chipotle' && github.ref == 'refs/heads/main'
+    environment: keychain-npm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Install OIDC-capable npm without lifecycle scripts
+        run: npm install -g npm@11.21.0 --ignore-scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: keychain-release
+          path: release
+      - name: Publish verified artifact using OIDC only
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          NPM_CONFIG_PROVENANCE: 'true'
+          NPM_CONFIG_IGNORE_SCRIPTS: 'true'
         run: |
-          version=$(node -p "require('./sdk/package.json').version")
-          tag="keychain-sdk-v$version"
-          # The publish step exits 0 only when this version is on the registry,
-          # published just now or earlier. A fresh publish takes about 2.5
-          # minutes to show up in `npm view` (2.2.3 and 2.3.0 both appeared 158 s
-          # after `npm publish` returned), so an immediate check misses it. Wait
-          # up to 10 minutes, and fail instead of skipping the tag silently.
-          attempts=40
-          for attempt in $(seq 1 "$attempts"); do
-            if npm view "@lit-protocol/keychain@$version" version --registry https://registry.npmjs.org/ >/dev/null 2>&1; then
-              break
+          spec="@lit-protocol/keychain@$RELEASE_VERSION"
+          if npm view "$spec" version --registry https://registry.npmjs.org/ >version.txt 2>registry-error.txt; then
+            test "$(cat version.txt)" = "$RELEASE_VERSION"
+            expected=$(npm view "$spec" dist.integrity --registry https://registry.npmjs.org/)
+            actual=$(node -e 'const fs=require("fs"),crypto=require("crypto"); console.log("sha512-"+crypto.createHash("sha512").update(fs.readFileSync("release/keychain.tgz")).digest("base64"));')
+            test "$actual" = "$expected" || { echo '::error::Existing version differs from this artifact; refusing to tag'; exit 1; }
+          else
+            grep -q 'E404' registry-error.txt || { cat registry-error.txt; exit 1; }
+            npm publish release/keychain.tgz --access public --ignore-scripts --registry https://registry.npmjs.org/
+          fi
+          for attempt in $(seq 1 40); do
+            if npm view "$spec" version --registry https://registry.npmjs.org/ >/dev/null; then
+              exit 0
             fi
-            if [ "$attempt" -eq "$attempts" ]; then
-              echo "::error::@lit-protocol/keychain@$version is still not on the registry after 10 minutes, so $tag was not created. Re-run this job: the publish step will find the version already published and this step will tag it."
-              exit 1
-            fi
-            echo "$version is not on the registry yet (attempt $attempt of $attempts); retrying in 15 s"
             sleep 15
           done
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "$tag already exists"; exit 0
+          echo '::error::Published version is not visible; refusing to tag.'
+          exit 1
+      - name: Tag the published commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tag="keychain-sdk-v$RELEASE_VERSION"
+          if existing=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha 2>/dev/null); then
+            test "$existing" = "$GITHUB_SHA" || { echo '::error::Release tag points to a different commit'; exit 1; }
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA"
           fi
-          git tag "$tag" "$GITHUB_SHA"
-          git push origin "refs/tags/$tag"

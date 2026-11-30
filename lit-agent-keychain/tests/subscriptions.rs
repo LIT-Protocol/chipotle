@@ -85,3 +85,27 @@ fn encrypted_usage_credentials_cannot_be_swapped_between_vaults() {
     bytes[15] ^= 1;
     assert!(decrypt_key(&hex::encode(bytes), "vault-a", &secret).is_err());
 }
+
+#[test]
+fn renewal_draft_grace_is_bounded_and_does_not_extend_paid_boundary() {
+    let now = OffsetDateTime::now_utc();
+    let sub = Subscription {
+        customer_id: None,
+        subscription_id: None,
+        status: "renewal_pending".into(),
+        paid_until: Some(now),
+        cancel_at_period_end: false,
+        checkout_id: None,
+        checkout_generation: 0,
+        custom_secret_limit: None,
+        custom_until: None,
+    };
+    assert!(sub.plan(now + Duration::minutes(59)).active);
+    assert!(!sub.plan(now + Duration::hours(2)).active);
+    assert_eq!(sub.plan(now).paid_until, Some(now.unix_timestamp()));
+    let cancelled = Subscription {
+        cancel_at_period_end: true,
+        ..sub
+    };
+    assert!(!cancelled.plan(now).active);
+}

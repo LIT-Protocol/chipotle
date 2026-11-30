@@ -253,8 +253,7 @@ test("credential replacement is owner-receipted; forged registry owners fail", a
     ).ok,
     false,
   );
-  // Tampering with the signed document breaks its receipt. An unverifiable
-  // receipt fails closed and cannot restore the original root owner.
+  // Tampered non-null credentials fail closed, even for the original owner.
   signed.document.owners = [f.authority.owner as any];
   assert.equal(
     (
@@ -461,6 +460,87 @@ test("Google device approvals survive token expiry, bind possession and stop at 
           challenge: expiredChallenge,
           signature: signAgent(expiredChallenge, key),
         },
+      })
+    ).ok,
+    false,
+  );
+});
+
+test("new authority verifies every pinned predecessor", async () => {
+  const { fixture } = await import("./harness.ts");
+  const f = await fixture();
+  const predecessors = JSON.parse(
+    await readFile(
+      new URL("../actions/authority-predecessors.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  const templates = new Map<string, string>();
+  for (const hash of predecessors)
+    templates.set(
+      hash,
+      await readFile(
+        new URL(`../actions/archive/authority/${hash}.js`, import.meta.url),
+        "utf8",
+      ),
+    );
+  f.h.extraFetch = async (input) => {
+    const code = templates.get(String(input).split("/").pop()!);
+    return new Response(code ?? "missing", { status: code ? 200 : 404 });
+  };
+  const url = `${f.authority.registry}/api/registry/credentials/${f.manifest.vaultId}`;
+  const document = {
+    v: V,
+    domain: DOMAIN,
+    kind: "credentials" as const,
+    vaultId: f.manifest.vaultId,
+    epoch: 1,
+    previousHash: null,
+    owners: [f.authority.owner],
+    notBefore: f.now - 1,
+    expiresAt: null,
+  };
+  for (const [hash, code] of templates) {
+    const cid = await actionCid(f.authority, code);
+    const signed = {
+      document: structuredClone(document),
+      receipt: makeReceipt(document, keyFor(cid), f.now),
+    };
+    f.h.registry.set(url, signed);
+    assert.equal(
+      (
+        await f.h.run(f.authority, {
+          document: f.policy,
+          proof: await f.ownerProof(f.policy),
+        })
+      ).ok,
+      true,
+      hash,
+    );
+    signed.document.owners = [
+      { kind: "wallet", address: "0x" + "1".repeat(40) },
+    ];
+    signed.receipt = makeReceipt(signed.document, keyFor(cid), f.now);
+    assert.equal(
+      (
+        await f.h.run(f.authority, {
+          document: f.policy,
+          proof: await f.ownerProof(f.policy),
+        })
+      ).ok,
+      false,
+      hash,
+    );
+  }
+  f.h.registry.set(url, {
+    document,
+    receipt: makeReceipt(document, randomBytes(), f.now),
+  });
+  assert.equal(
+    (
+      await f.h.run(f.authority, {
+        document: f.policy,
+        proof: await f.ownerProof(f.policy),
       })
     ).ok,
     false,

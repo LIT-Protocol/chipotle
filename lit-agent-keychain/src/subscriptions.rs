@@ -51,8 +51,13 @@ impl Subscription {
     pub fn plan(&self, now: OffsetDateTime) -> Plan {
         let custom =
             self.custom_secret_limit.is_some() && self.custom_until.is_some_and(|end| end > now);
-        let active =
-            custom || (self.status == "active" && self.paid_until.is_some_and(|end| end > now));
+        let active = custom
+            || (self.status == "active" && self.paid_until.is_some_and(|end| end > now))
+            || (self.status == "renewal_pending"
+                && !self.cancel_at_period_end
+                && self
+                    .paid_until
+                    .is_some_and(|end| end + time::Duration::hours(2) > now));
         Plan {
             plan: if custom {
                 "custom"
@@ -186,7 +191,7 @@ pub async fn sync_locked(
         .collect();
     matching.sort_by_key(|s| (s["status"] == "active", s["created"].as_i64().unwrap_or(0)));
     let latest = matching.last();
-    let (id, status, until, cancel) = if let Some(s) = latest {
+    let (id, mut status, mut until, cancel) = if let Some(s) = latest {
         let paid = s["latest_invoice"]["status"] == "paid";
         let end = if paid {
             s["items"]["data"][0]["current_period_end"]
@@ -204,6 +209,20 @@ pub async fn sync_locked(
     } else {
         (None, "none".into(), None, false)
     };
+    // Stripe can leave a renewal invoice in draft before finalization. Keep
+    // the original paid boundary, never move it forward without payment.
+    if latest.is_some_and(|s| {
+        s["latest_invoice"]["status"] == "draft"
+            && s["latest_invoice"]["billing_reason"] == "subscription_cycle"
+    }) && id == subscription.subscription_id
+        && status == "active"
+        && !cancel
+        && matches!(subscription.status.as_str(), "active" | "renewal_pending")
+        && subscription.paid_until.is_some()
+    {
+        status = "renewal_pending".into();
+        until = subscription.paid_until;
+    }
     if id != subscription.subscription_id
         || status != subscription.status
         || until != subscription.paid_until
@@ -220,6 +239,7 @@ pub async fn sync_locked(
     Ok(())
 }
 pub async fn refresh(pool: &PgPool, stripe: &Stripe, vault: &str) -> Result<(), ApiError> {
+    let _remote_work = crate::db::admit(crate::db::Work::Background).await?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
     let sub = lock(&mut tx, vault).await?;
     sync_locked(&mut tx, stripe, vault, &sub).await?;
@@ -232,6 +252,7 @@ pub async fn status(
     cfg: &State<Config>,
 ) -> ApiResult<Value> {
     let mut tx = pool.begin().await.map_err(api::internal)?;
+    crate::registry::lock_session(&mut tx, &session).await?;
     let sub = lock(&mut tx, &session.vault_id).await?;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM kc_secrets WHERE vault_id=$1")
         .bind(&session.vault_id)
@@ -257,7 +278,12 @@ pub async fn refresh_route(
         60,
     )
     .await?;
-    refresh(pool, stripe, &session.vault_id).await?;
+    let _remote_work = crate::db::remote_work().await?;
+    let mut tx = pool.begin().await.map_err(api::internal)?;
+    crate::registry::lock_session(&mut tx, &session).await?;
+    let sub = lock(&mut tx, &session.vault_id).await?;
+    sync_locked(&mut tx, stripe, &session.vault_id, &sub).await?;
+    tx.commit().await.map_err(api::internal)?;
     Ok(Json(json!({"ok":true})))
 }
 #[post("/api/billing/checkout")]
@@ -268,9 +294,13 @@ pub async fn checkout(
     stripe: &State<Stripe>,
     cfg: &State<Config>,
 ) -> ApiResult<Value> {
+    // Rate limit first: an over-budget caller never occupies a remote-work slot.
     billing::reserve(pool, &format!("checkout:{}", session.vault_id), 3600, 20).await?;
+    let _remote_work = crate::db::remote_work().await?;
+    stripe.validate_configuration().await.map_err(unavailable)?;
     let vault = &session.vault_id;
     let mut tx = pool.begin().await.map_err(api::internal)?;
+    crate::registry::lock_session(&mut tx, &session).await?;
     let mut sub = lock(&mut tx, vault).await?;
     let customer = if let Some(customer) = sub.customer_id.clone() {
         customer
@@ -296,18 +326,30 @@ pub async fn checkout(
             .execute(&mut *tx)
             .await
             .map_err(api::internal)?;
+        sqlx::query("INSERT INTO kc_audit(vault_id,event) VALUES($1,'billing_customer_created')")
+            .bind(vault)
+            .execute(&mut *tx)
+            .await
+            .map_err(api::internal)?;
         customer
     };
     // Persist the customer before creating any subscription; webhook routing is stable.
     tx.commit().await.map_err(api::internal)?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
+    crate::registry::lock_session(&mut tx, &session).await?;
     sub = lock(&mut tx, vault).await?;
     sync_locked(&mut tx, stripe, vault, &sub).await?;
     sub = lock(&mut tx, vault).await?;
     if sub.plan(OffsetDateTime::now_utc()).active
         || matches!(
             sub.status.as_str(),
-            "active" | "past_due" | "unpaid" | "incomplete" | "trialing" | "paused"
+            "active"
+                | "renewal_pending"
+                | "past_due"
+                | "unpaid"
+                | "incomplete"
+                | "trialing"
+                | "paused"
         )
     {
         tx.commit().await.map_err(api::internal)?;
@@ -410,11 +452,16 @@ pub async fn portal(
     stripe: &State<Stripe>,
     cfg: &State<Config>,
 ) -> ApiResult<Value> {
+    // Rate limit first: an over-budget caller never occupies a remote-work slot.
     billing::reserve(pool, &format!("portal:{}", session.vault_id), 3600, 30).await?;
+    let _remote_work = crate::db::remote_work().await?;
+    stripe.validate_configuration().await.map_err(unavailable)?;
+    let mut tx = pool.begin().await.map_err(api::internal)?;
+    crate::registry::lock_session(&mut tx, &session).await?;
     let customer: Option<String> =
         sqlx::query_scalar("SELECT customer_id FROM kc_subscriptions WHERE vault_id=$1")
             .bind(&session.vault_id)
-            .fetch_optional(pool.inner())
+            .fetch_optional(&mut *tx)
             .await
             .map_err(api::internal)?
             .flatten();
@@ -431,6 +478,12 @@ pub async fn portal(
         )
         .await
         .map_err(unavailable)?;
+    sqlx::query("INSERT INTO kc_audit(vault_id,event) VALUES($1,'billing_portal_created')")
+        .bind(&session.vault_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(api::internal)?;
+    tx.commit().await.map_err(api::internal)?;
     Ok(Json(
         json!({"url":stripe_url(&result,"billing.stripe.com",cfg)?}),
     ))
@@ -498,6 +551,7 @@ pub async fn webhook(
     let Some(vault) = vault else {
         return Ok(Status::Ok);
     };
+    let _remote_work = crate::db::admit(crate::db::Work::Webhook).await?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
     let sub = lock(&mut tx, &vault).await?;
     let inserted =

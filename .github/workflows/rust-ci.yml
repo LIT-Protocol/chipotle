@@ -137,4 +137,8 @@ jobs:
         # lints to warnings so they don't fail the build.
         # NB: as of cargo-deny 0.20, --config is a top-level flag and must
         # come before `check`.
-        run: cargo deny --config ${{ github.workspace }}/deny.toml check -W advisory-not-detected -W unmatched-source advisories sources
+        run: |
+          # The shared resolver advisory exclusion is valid only while DNSSEC
+          # stays disabled in every application graph, including future ones.
+          python3 ${{ github.workspace }}/scripts/check-hickory-advisories.py --features-only
+          cargo deny --config ${{ github.workspace }}/deny.toml check -W advisory-not-detected -W unmatched-source advisories sources

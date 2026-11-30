@@ -20,6 +20,7 @@
     "@hpke/core": "1.9.0",
     "@hpke/dhkem-x25519": "1.8.0",
     "@lit-protocol/agent-keychain-library": "https://codeload.github.com/LIT-Protocol/agent-keychain-library/tar.gz/b892f5854ab8b81551d29da1ac058f7a1649e018",
+    "@lit-protocol/core-sdk": "0.1.1",
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.0.1",
     "@rainbow-me/rainbowkit": "2.2.11",
@@ -42,10 +43,11 @@
     "@vitejs/plugin-react": "5.1.4",
     "esbuild": "0.28.2",
     "prettier": "3.9.6",
+    "railway": "3.16.0",
     "tsx": "4.21.0",
     "typescript": "5.9.3",
     "vite": "7.3.7",
-    "zod-action-templates": "npm:zod@4.3.6"
+    "zod-action-templates": "npm:zod@4.6.7"
   },
   "engines": {
     "node": ">=22.16"

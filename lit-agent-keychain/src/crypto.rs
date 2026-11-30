@@ -66,7 +66,7 @@ pub fn verify_signed(signed: &Signed, public_key: &str, vault: &str) -> Result<(
     }
     let key = VerifyingKey::from_sec1_bytes(&hex::decode(public_key.trim_start_matches("0x"))?)?;
     let signature = Signature::from_slice(&hex::decode(&signed.receipt.signature)?)?;
-    if signature.normalize_s().is_some() {
+    if signature.normalize_s() != signature {
         bail!("non-canonical signature");
     }
     key.verify_prehash(

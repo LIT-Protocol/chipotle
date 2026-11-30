@@ -13,6 +13,7 @@ import {
   type SecretBundle,
 } from "../sdk/src/index.ts";
 import { hex, randomBytes, signAgent, unhex } from "../protocol/crypto.ts";
+import { fixtureSql } from "./storage-fixture.ts";
 import { handleMessage } from "../sdk/mcp.mjs";
 const api = process.env.KEYCHAIN_TEST_API;
 const lit = process.env.KEYCHAIN_TEST_LIT || "http://127.0.0.1:55440";
@@ -42,15 +43,18 @@ test(
       });
     const a = Keychain.generateKey(),
       b = Keychain.generateKey();
+    const allowedVaultIds: string[] = [];
     const client = new LiveKeychain(a.privateKey, {
+      allowedVaultIds,
       serviceUrl: api!,
       litApiUrl: lit,
     });
     const other = new LiveKeychain(b.privateKey, {
+      allowedVaultIds,
       serviceUrl: api!,
       litApiUrl: lit,
     });
-    const owner = async () => {
+    const owner = async (trusted = true) => {
       const account = privateKeyToAccount(`0x${hex(randomBytes())}`);
       const descriptor = {
         kind: "wallet" as const,
@@ -69,6 +73,7 @@ test(
         new LitConnection(lit),
       );
       await c.login();
+      if (trusted) allowedVaultIds.push(c.vaultId);
       return c;
     };
     try {
@@ -80,9 +85,23 @@ test(
         await post("/api/agents/challenge", { agentPublicKey: a.publicKey })
       ).json();
       const proof = {
+        allowedVaultIds: [],
         challenge,
         signature: signAgent(challenge, unhex(a.privateKey)),
       };
+      // A client from before vault acceptance sends no list. It is told to
+      // update, never served an unfiltered (or silently empty) answer.
+      const legacyChallenge = await (
+        await post("/api/agents/challenge", { agentPublicKey: a.publicKey })
+      ).json();
+      const legacy = await post("/api/agents/discover", {
+        challenge: legacyChallenge,
+        signature: signAgent(legacyChallenge, unhex(a.privateKey)),
+      });
+      assert.equal(legacy.status, 426);
+      assert.deepEqual(await legacy.json(), {
+        error: "update_keychain_client_then_trust_vault",
+      });
       assert.equal(
         (
           await post("/api/agents/discover", {
@@ -143,6 +162,7 @@ test(
         await post("/api/agents/challenge", { agentPublicKey: a.publicKey })
       ).json();
       const allowedProof = {
+        allowedVaultIds,
         challenge: allowedChallenge,
         signature: signAgent(allowedChallenge, unhex(a.privateKey)),
       };
@@ -164,6 +184,36 @@ test(
         /local-live-secret|local-master-only|local-test-only|privateKey|grants|owners/,
       );
       assert.equal((await client.list())[0].name, "LIVE_TEST");
+      // Expired grants in a trusted vault do not count toward the discovery cap.
+      // Invalid signatures here are intentional: inactive policies are discarded
+      // before any sponsorship or receipt lookup, not treated as authority.
+      fixtureSql(
+        c.vaultId,
+        `BEGIN;
+        INSERT INTO kc_secrets(id,vault_id,name,manifest,action_cid,current_version)
+        SELECT md5(:'vault'||i::text)||md5(i::text||:'vault'), s.vault_id, 'INACTIVE_FIXTURE_'||i, s.manifest,s.action_cid,s.current_version
+        FROM kc_secrets s CROSS JOIN generate_series(1,1001) i WHERE s.vault_id=:'vault' AND s.name='LIVE_TEST';
+        INSERT INTO kc_envelopes(secret_id,version,envelope_hash,signed)
+        SELECT s.id,e.version,e.envelope_hash,e.signed FROM kc_secrets s CROSS JOIN kc_secrets original JOIN kc_envelopes e ON e.secret_id=original.id
+        WHERE s.vault_id=:'vault' AND s.name LIKE 'INACTIVE_FIXTURE_%' AND original.vault_id=:'vault' AND original.name='LIVE_TEST';
+        INSERT INTO kc_policies(hash,vault_id,scope,epoch,signed)
+        SELECT 'inactive-fixture-'||s.id,s.vault_id,'secret:'||s.id,p.epoch,jsonb_set(p.signed,'{document,expiresAt}','0')
+        FROM kc_secrets s CROSS JOIN kc_registry r JOIN kc_policies p ON p.hash=r.policy_hash JOIN kc_secrets original ON r.scope='secret:'||original.id
+        WHERE s.vault_id=:'vault' AND s.name LIKE 'INACTIVE_FIXTURE_%' AND original.vault_id=:'vault' AND original.name='LIVE_TEST';
+        INSERT INTO kc_registry(scope,vault_id,policy_hash,epoch)
+        SELECT scope,vault_id,hash,epoch FROM kc_policies WHERE vault_id=:'vault' AND hash LIKE 'inactive-fixture-%';
+        COMMIT;`,
+      );
+      assert.equal((await client.list()).length, 1);
+      fixtureSql(
+        c.vaultId,
+        `BEGIN;
+        DELETE FROM kc_registry WHERE vault_id=:'vault' AND policy_hash LIKE 'inactive-fixture-%';
+        DELETE FROM kc_policies WHERE vault_id=:'vault' AND hash LIKE 'inactive-fixture-%';
+        DELETE FROM kc_secrets WHERE vault_id=:'vault' AND name LIKE 'INACTIVE_FIXTURE_%';
+        COMMIT;`,
+      );
+
       assert.equal(await client.get("LIVE_TEST"), "local-live-secret");
       assert.deepEqual(await other.list(), []);
       bundle = await c.delegate(bundle, b.publicKey, "agent B");
@@ -193,7 +243,9 @@ test(
       const dir = mkdtempSync(`${tmpdir()}/keychain-live-`);
       try {
         const file = `${dir}/identity.json`;
-        writeFileSync(file, JSON.stringify({ v: 2, ...a }), { mode: 0o600 });
+        writeFileSync(file, JSON.stringify({ v: 2, ...a, allowedVaultIds }), {
+          mode: 0o600,
+        });
         const env = {
           ...process.env,
           KEYCHAIN_SERVICE_URL: api!,
@@ -301,9 +353,16 @@ test(
         body: JSON.stringify(signed),
       });
       // Same name in another vault must never silently select a different secret.
-      const secondOwner = await owner();
+      const secondOwner = await owner(false);
       let second = await secondOwner.create("LIVE_TEST", "other-vault-value");
       second = await secondOwner.delegate(second, a.publicKey, "agent A");
+      assert.equal(
+        (await client.list()).length,
+        1,
+        "unsolicited same-name grant cannot cause ambiguity",
+      );
+      assert.equal(await client.get("LIVE_TEST"), "local-live-secret");
+      allowedVaultIds.push(secondOwner.vaultId);
       assert.equal((await client.list()).length, 2);
       const otherInventory = await other.list();
       assert.equal(otherInventory.length, 1);

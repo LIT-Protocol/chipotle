@@ -14,6 +14,7 @@ import {
   BASE_PUBLIC_RPC_URLS,
   DEFAULT_LIT_API_URL,
   LitConnection,
+  type AttestationReportV2,
 } from "../sdk/src/index.ts";
 import {
   attestationStatementDigest,
@@ -660,7 +661,7 @@ test("verifyLitEndpoint needs no configuration and only knows built-in origins",
   await withBuiltInPolicy(TEST_POLICY, async () => {
     served = serve(DEFAULT_LIT_API_URL);
     try {
-      const report = await verifyLitEndpoint();
+      const report = (await verifyLitEndpoint()) as AttestationReportV2;
       assert.equal(report.origin, DEFAULT_LIT_API_URL);
       assert.equal(report.bootBinding, "kms-certified");
       // Source builds run the browser TLS stub; the Node build binds TLS.
@@ -680,7 +681,11 @@ test("verifyLitEndpoint needs no configuration and only knows built-in origins",
         `${DEFAULT_LIT_API_URL}/some/path`,
         { rpcUrl: pinned },
       );
-      assert.ok(report.checks.includes("kms-certified-boot-binding"));
+      assert.ok(
+        (report as AttestationReportV2).checks.includes(
+          "kms-certified-boot-binding",
+        ),
+      );
       assert.equal(served.calls.filter((u) => u === pinned).length, 3);
       assert.ok(!served.calls.some((u) => BASE_PUBLIC_RPC_URLS.includes(u)));
     } finally {
@@ -716,11 +721,10 @@ test("upgrading changes nothing: SDK connections keep the v1 checks for every or
   } finally {
     served.restore();
   }
-  // Origins are used as given, as before: a trailing-dot spelling is not
-  // rewritten to the built-in origin and keeps having no built-in policy.
+  // Equivalent trailing-dot names cannot skip the built-in policy.
   const dotted = new LitConnection(`${DEFAULT_LIT_API_URL}.`);
-  assert.equal(dotted.url, `${DEFAULT_LIT_API_URL}.`);
-  assert.equal(dotted.attestationPolicy, undefined);
+  assert.equal(dotted.url, DEFAULT_LIT_API_URL);
+  assert.equal(dotted.attestationPolicy, CHIPOTLE_ATTESTATION_POLICY);
   // An origin an application registers at runtime is verified with v1 too.
   ATTESTED_ORIGINS[ORIGIN] = CHIPOTLE_ATTESTATION_POLICY;
   const legacy = serve(ORIGIN);

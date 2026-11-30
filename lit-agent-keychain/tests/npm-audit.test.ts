@@ -72,7 +72,7 @@ function audit(vulnerabilities: Record<string, Vulnerability>): AuditReport {
 // The shape of this branch's real `npm audit --json`, trimmed: zod carries the
 // advisory and the wallet packages are flagged only through it.
 function report(
-  zodNodes = [...WALLET_COPIES, TEMPLATE_COPY],
+  zodNodes = [...WALLET_COPIES],
   extra: Record<string, Vulnerability> = {},
 ): AuditReport {
   return audit({
@@ -90,9 +90,8 @@ test("the allowlist accepts the zod advisory only at the listed copies", () => {
   const verdict = evaluateAudit(report(), allowlist);
   assert.deepEqual(verdict.failures, []);
   assert.deepEqual(verdict.unused, []);
-  assert.equal(verdict.accepted.length, 2);
+  assert.equal(verdict.accepted.length, 1);
   assert.match(verdict.accepted[0], /GHSA-mrhx-c7xc-m3w5 .*appkit-wallet/);
-  assert.match(verdict.accepted[1], /zod-action-templates: zod 4\.3\.6/);
   assert.deepEqual(verdict.dependents, [
     "@reown/appkit-wallet",
     "@wagmi/connectors",
@@ -103,12 +102,10 @@ test("the allowlist accepts the zod advisory only at the listed copies", () => {
 test("our own zod or a new copy below the fix fails", () => {
   for (const extra of [
     "node_modules/zod",
+    TEMPLATE_COPY,
     "node_modules/x402/node_modules/zod",
   ]) {
-    const verdict = evaluateAudit(
-      report([...WALLET_COPIES, TEMPLATE_COPY, extra]),
-      allowlist,
-    );
+    const verdict = evaluateAudit(report([...WALLET_COPIES, extra]), allowlist);
     assert.equal(verdict.failures.length, 1, extra);
     assert.match(
       verdict.failures[0],
@@ -269,10 +266,10 @@ test("the summary that sets npm's exit code must match the findings", () => {
 test("an empty allowlist is plain --audit-level=low; stale entries are reported", () => {
   assert.equal(evaluateAudit(report(), { accepted: [] }).failures.length, 1);
   assert.deepEqual(evaluateAudit(audit({}), allowlist).failures, []);
-  const verdict = evaluateAudit(report(WALLET_COPIES), allowlist);
+  const verdict = evaluateAudit(report(WALLET_COPIES.slice(1)), allowlist);
   assert.deepEqual(verdict.failures, []);
   assert.deepEqual(verdict.unused, [
-    `GHSA-mrhx-c7xc-m3w5 for zod no longer matches ${TEMPLATE_COPY}; remove it from npm-audit-allowlist.json`,
+    `GHSA-mrhx-c7xc-m3w5 for zod no longer matches ${WALLET_COPIES[0]}; remove it from npm-audit-allowlist.json`,
   ]);
 });
 
@@ -336,7 +333,7 @@ test("CLI exit codes, with a stub npm on PATH", async () => {
   await withStubNpm(async (run) => {
     let r = await run(JSON.stringify(report()));
     assert.equal(r.code, 0, r.out);
-    assert.match(r.out, /::warning title=npm audit::2 exception\(s\)/);
+    assert.match(r.out, /::warning title=npm audit::1 exception\(s\)/);
     assert.match(r.out, /npm-audit: ok/);
 
     r = await run(JSON.stringify(audit({})), 0);
@@ -348,10 +345,7 @@ test("CLI exit codes, with a stub npm on PATH", async () => {
     );
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /::error title=npm audit::zod GHSA-mrhx-c7xc-m3w5/);
-    assert.match(
-      r.out,
-      /::warning title=npm audit allowlist::.*zod-action-templates/,
-    );
+    assert.doesNotMatch(r.out, /npm audit allowlist::.*zod-action-templates/);
 
     r = await run("npm error code ENOTFOUND\n");
     assert.equal(r.code, 1, r.out);
@@ -414,9 +408,19 @@ test("report text cannot start a workflow command", async () => {
   });
 });
 
-test("picomatch exception is limited to the reviewed advisory and copies", () => {
-  const entry = fullAllowlist.accepted.find((e) => e.package === "picomatch");
-  assert.ok(entry);
+test("additional exceptions are limited to their advisory and installation paths", () => {
+  // The real picomatch advisory was withdrawn on 2026-11-18. Keep this
+  // synthetic fixture to exercise multi-package policies without accepting it.
+  const entry = {
+    advisory: "GHSA-fc5q-39xc-vjpf",
+    package: "picomatch",
+    paths: [
+      "node_modules/picomatch",
+      "node_modules/anymatch/node_modules/picomatch",
+    ],
+    reason: "Synthetic policy fixture; not an accepted production exception.",
+  };
+  const fixtureAllowlist = { accepted: [...fullAllowlist.accepted, entry] };
   const via = advisory({
     name: "picomatch",
     url: "https://github.com/advisories/GHSA-fc5q-39xc-vjpf",
@@ -425,7 +429,7 @@ test("picomatch exception is limited to the reviewed advisory and copies", () =>
   const make = (nodes: string[], item = via) =>
     audit({ picomatch: vulnerability("picomatch", [item], nodes) });
   assert.deepEqual(
-    evaluateAudit(make(entry.paths), fullAllowlist).failures,
+    evaluateAudit(make(entry.paths), fixtureAllowlist).failures,
     [],
   );
   assert.ok(
@@ -434,7 +438,7 @@ test("picomatch exception is limited to the reviewed advisory and copies", () =>
         ...entry.paths,
         "node_modules/new-consumer/node_modules/picomatch",
       ]),
-      fullAllowlist,
+      fixtureAllowlist,
     ).failures.length,
   );
   assert.ok(
@@ -443,11 +447,11 @@ test("picomatch exception is limited to the reviewed advisory and copies", () =>
         ...via,
         url: "https://github.com/advisories/GHSA-xxxx-yyyy-zzzz",
       }),
-      fullAllowlist,
+      fixtureAllowlist,
     ).failures.length,
   );
   assert.ok(
-    evaluateAudit(audit({}), fullAllowlist).unused.some((s) =>
+    evaluateAudit(audit({}), fixtureAllowlist).unused.some((s) =>
       s.includes("picomatch"),
     ),
   );
