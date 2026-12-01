@@ -25,9 +25,7 @@ use std::sync::LazyLock;
 /// egress filtering. Empty/unset (the production default) = full filtering.
 ///
 /// This is an operator-only escape hatch for reaching a trusted internal
-/// endpoint (e.g. a co-located service) and is set by the Keychain runtime-
-/// fixture test harness (`lit-agent-keychain/scripts/test-runtime.mjs`) so its
-/// `127.0.0.1` fixture is reachable. Action code cannot set process env, so an
+/// endpoint (e.g. a co-located service). Action code cannot set process env, so an
 /// untrusted action can never widen this. Only exact IP literals are honored —
 /// hostnames are intentionally unsupported (they'd reopen DNS-rebinding).
 pub const EGRESS_ALLOWLIST_ENV: &str = "LIT_ACTIONS_EGRESS_ALLOWLIST";

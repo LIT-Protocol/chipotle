@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -130,20 +130,7 @@ impl TestClient {
             }
             UnionResponse::IncrementFetchCount(req) => {
                 self.messages.put(req);
-                // Multi-fetch fixtures queue distinct counter responses. Keep any
-                // remainder in the store so Drop also detects unused responses.
-                if let Some(mut responses) = self
-                    .messages
-                    .try_take::<VecDeque<IncrementFetchCountResponse>>()
-                {
-                    let response = responses.pop_front().expect("empty fetch response queue");
-                    if !responses.is_empty() {
-                        self.messages.put(responses);
-                    }
-                    response.into()
-                } else {
-                    self.messages.take::<IncrementFetchCountResponse>().into()
-                }
+                self.messages.take::<IncrementFetchCountResponse>().into()
             }
             UnionResponse::AesDecrypt(req) => {
                 self.messages.put(req);
@@ -2503,68 +2490,4 @@ async fn secp256k1_precompute_warmed_in_snapshot(mut client: TestClient) {
          lit-actions/ext/js/99_patches.js (ethers SigningKey/signDigest API drift?)."
     );
     assert!(client.received::<ExecutionResult>().success);
-}
-
-/// Runs the complete Keychain decryptor bundle in the actual Deno worker. The
-/// fixture's key derivation is synthetic; this is not a live TEE attestation test.
-/// Start lit-agent-keychain/scripts/runtime-vector.ts and set KEYCHAIN_RUNTIME_VECTOR.
-#[rstest]
-#[tokio::test]
-#[ignore = "requires the Keychain runtime fixture server"]
-async fn keychain_encrypted_release(mut client: TestClient) {
-    let path = std::env::var("KEYCHAIN_RUNTIME_VECTOR").unwrap();
-    let trace_path = format!("{path}.trace");
-    let trace_file = std::fs::File::create(&trace_path).unwrap();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(std::sync::Mutex::new(trace_file))
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).unwrap();
-    let vector: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let mut request: ExecutionRequest = vector["code"].as_str().unwrap().to_owned().into();
-    request.js_params = Some(serde_json::to_vec(&vector["params"]).unwrap());
-    client
-        // Policy lookup followed by the single-use nonce claim. Missing or
-        // additional fetches must fail the fixture's response accounting.
-        .respond_with(VecDeque::from([
-            IncrementFetchCountResponse { fetch_count: 1 },
-            IncrementFetchCountResponse { fetch_count: 2 },
-        ]))
-        .respond_with(GetLitActionPublicKeyResponse {
-            public_key: vector["authorityPublicKey"].as_str().unwrap().into(),
-        })
-        .respond_with(GetLitActionPrivateKeyResponse {
-            secret: vector["privateKey"].as_str().unwrap().into(),
-        })
-        .respond_with(SetResponseResponse {});
-    let result = client.execute_js(request).await.unwrap();
-    assert!(result.success);
-    let response = client.received::<SetResponseRequest>().response;
-    let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
-    assert_eq!(
-        parsed["ok"], true,
-        "runtime rejected Keychain bundle: {response}"
-    );
-    assert!(parsed["result"]["payload"]["sealed"]["ciphertext"].is_string());
-    assert!(!response.contains(vector["expected"].as_str().unwrap()));
-    std::fs::write(format!("{path}.response"), response).unwrap();
-    client.received::<IncrementFetchCountRequest>();
-    client.received::<GetLitActionPublicKeyRequest>();
-    client.received::<GetLitActionPrivateKeyRequest>();
-    client.received::<ExecutionResult>();
-    let trace = std::fs::read_to_string(trace_path).unwrap();
-    assert!(
-        !trace.contains(
-            vector["privateKey"]
-                .as_str()
-                .unwrap()
-                .trim_start_matches("0x")
-        ),
-        "private action key leaked to tracing"
-    );
-    assert!(
-        !trace.contains(vector["expected"].as_str().unwrap()),
-        "protected plaintext leaked to tracing"
-    );
 }

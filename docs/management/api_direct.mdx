@@ -11,7 +11,7 @@ The same workflows can be done via the REST API. The API itself is under `/core/
 - `X-Api-Key: your-api-key`
 - or `Authorization: Bearer your-api-key`
 
-Optionally send `X-Privacy-Mode: true` on any request. The server then tags the request ID and suppresses its own log events for that request, so request details (including `js_params` and action output) are not written to Chipotle's server logs. Use it whenever an action call carries anything you would not want in an operator's logs. The [Lit Agent Keychain](https://github.com/LIT-Protocol/chipotle/tree/main/lit-agent-keychain) sets it on every call.
+Optionally send `X-Privacy-Mode: true` on any request. The server then tags the request ID and suppresses its own log events for that request, so request details (including `js_params` and action output) are not written to Chipotle's server logs. Use it whenever an action call carries anything you would not want in an operator's logs.
 
 Examples below assume `KEY=your_account_or_usage_api_key` and `BASE=https://api2.chipotle.litprotocol.com` (the hosted production API).
 

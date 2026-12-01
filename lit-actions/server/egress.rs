@@ -393,8 +393,7 @@ mod tests {
     /// via `LIT_ACTIONS_EGRESS_ALLOWLIST=127.0.0.1 cargo test ...
     /// allowlist_exempts_loopback`). Verifies both layers exempt the IP: the
     /// resolver-level `is_forbidden_ip` and the permission-level deny_net (the
-    /// covering `127.0.0.0/8` entry is dropped) — this is exactly the keychain
-    /// runtime-fixture path.
+    /// covering `127.0.0.0/8` entry is dropped).
     #[test]
     fn allowlist_exempts_loopback() {
         let loopback: IpAddr = "127.0.0.1".parse().unwrap();

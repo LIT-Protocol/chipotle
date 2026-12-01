@@ -5,7 +5,7 @@ description: "Stamp a small config object into an audited action template to min
 
 Every Lit Action has its own key: `Lit.Actions.getLitActionPrivateKey()` returns a secp256k1 private key that the TEE derives from the action's IPFS CID. Change one byte of the source and you get a new CID and a new key.
 
-That property is usually described as a guarantee ("only this exact code can sign"). It is also a **factory**. Take one audited template, append a small JSON constant, and you have a brand-new immutable action with a brand-new key that only that code can use. Repeat with a different constant and you have another. We call these **derived actions**, and they are the primitive underneath the [Lit Agent Keychain](https://github.com/LIT-Protocol/chipotle/tree/main/lit-agent-keychain), where every stored secret is its own derived action.
+That property is usually described as a guarantee ("only this exact code can sign"). It is also a **factory**. Take one audited template, append a small JSON constant, and you have a brand-new immutable action with a brand-new key that only that code can use. Repeat with a different constant and you have another. We call these **derived actions**.
 
 ```
 template.js  +  const MANIFEST = {"secretId":"a1…"}   →  CID Qm1…  →  key K1
@@ -76,10 +76,10 @@ export function actionSource(template, manifest) {
 }
 ```
 
-`canonical()` must be deterministic: sort object keys, reject floats and `undefined`, and never depend on insertion order. Two parties who compute the source independently (a browser, a backend, a verifier) must get identical bytes, or they will get different CIDs. The Keychain's implementation is [`protocol/crypto.ts`](https://github.com/LIT-Protocol/chipotle/blob/main/lit-agent-keychain/protocol/crypto.ts); it sorts ASCII property names and permits only safe integers.
+`canonical()` must be deterministic: sort object keys, reject floats and `undefined`, and never depend on insertion order. Two parties who compute the source independently (a browser, a backend, a verifier) must get identical bytes, or they will get different CIDs.
 
 <Warning>
-**Changing the template's bytes changes every instance's key.** A dependency bump, a minifier upgrade, or a reformat gives every derived action a new CID and orphans every key derived from the old one. Treat the built template as a release artifact: commit the bundle, record its hash, and introduce new templates as an explicit migration. The Keychain records `sha256(template)` in `generated/release.json` and refuses to silently rebuild a deployed template.
+**Changing the template's bytes changes every instance's key.** A dependency bump, a minifier upgrade, or a reformat gives every derived action a new CID and orphans every key derived from the old one. Treat the built template as a release artifact: commit the bundle, record its hash, and introduce new templates as an explicit migration.
 </Warning>
 
 ### 3. Compute the CID locally
@@ -135,7 +135,7 @@ Chipotle identifies an action by the CIDv0 of its UTF-8 source (UnixFS, 256 KiB 
 Skip this step when using a wildcard execution key and no PKP wallet. For a scoped execution key, add the derived CID to a group exactly as you would any action. `add_action_to_group` takes the raw CID; `add_group` takes keccak256 hashes of the CID string.
 
 ```javascript
-// One call per derived instance. The Keychain does this at secret creation.
+// One call per derived instance.
 await client.addActionToGroup({ apiKey: masterKey, groupId, actionIpfsCid: cid });
 
 // Or pre-permit at group creation time:
@@ -177,7 +177,7 @@ Protect derived-key operations with authorization in the action itself. To limit
 }
 ```
 
-Such a key cannot add new CIDs to the group. If the group permits only specific CIDs, the key can execute only those actions and can use only the PKPs permitted alongside them. A group with the all-actions wildcard deliberately permits arbitrary code. These restrictions apply to this usage key; they do not stop someone from executing the same derived action using their own account's wildcard key. What it *can* do is pay for executions, so treat it as a billing credential, not an authority credential. In the Keychain, the per-vault execution key is deliberately given to owners and agents; authority comes from signatures the action verifies, never from the key. Read [API Keys](/management/api_keys) for the permission model.
+Such a key cannot add new CIDs to the group. If the group permits only specific CIDs, the key can execute only those actions and can use only the PKPs permitted alongside them. A group with the all-actions wildcard deliberately permits arbitrary code. These restrictions apply to this usage key; they do not stop someone from executing the same derived action using their own account's wildcard key. What it *can* do is pay for executions, so treat it as a billing credential, not an authority credential. Read [API Keys](/management/api_keys) for the permission model.
 
 ## Discovering an action's public key without running it
 
@@ -185,7 +185,7 @@ Verifiers need the public key of a derived action before trusting anything it si
 
 **Inside another action:** `Lit.Actions.getLitActionPublicKey({ ipfsId })` and `getLitActionWalletAddress({ ipfsId })` work for *any* CID. They require no group permission (the key is public) and count toward the per-execution limit of ten key operations.
 
-**From outside Lit:** run a tiny fixed helper action that does nothing but look up a key. This is what the Keychain SDK does; the helper is enrolled in a group every usage key can execute.
+**From outside Lit:** run a tiny fixed helper action that does nothing but look up a key. Enroll the helper in a group the caller’s usage key can execute.
 
 ```javascript
 // public-key.js — fixed source, enrolled once. Returns only public information.
@@ -200,12 +200,12 @@ async function main(params) {
 ```
 
 <Note>
-Fetch public keys from the Lit origin you trust, directly over TLS, and cache them. Never accept a "here is the action's public key" value from an intermediary such as your own backend, because a compromised backend could substitute a key it controls. The Keychain SDK pins the Lit origin at build time and refuses replacement endpoints from API responses. For a stronger check, verify the TEE itself with [remote attestation](/architecture/verification/attestation) before the first request.
+Fetch public keys from the Lit origin you trust, directly over TLS, and cache them. Never accept a "here is the action's public key" value from an intermediary such as your own backend, because a compromised backend could substitute a key it controls. For a stronger check, verify the TEE itself with [remote attestation](/architecture/verification/attestation) before the first request.
 </Note>
 
 ## Deriving an encryption key from the action key
 
-The identity key is a 32-byte secp256k1 scalar. Run it through HKDF and you get keys for other purposes that are still bound to this exact code. The Keychain derives an X25519 key for HPKE so that a secret can be **encrypted to a derived action** in the browser, with no PKP at all:
+The identity key is a 32-byte secp256k1 scalar. Run it through HKDF and you get keys for other purposes that are still bound to this exact code. For example, derive an X25519 key for HPKE so that a secret can be **encrypted to a derived action** in the browser, with no PKP at all:
 
 ```javascript
 import { hkdf } from "@noble/hashes/hkdf.js";
@@ -233,28 +233,17 @@ if (params.operation === "publicKey") {
 }
 ```
 
-The client checks the challenge matches the one it sent, the manifest hash matches the manifest it derived the CID from, and the signature verifies under the identity key for that CID. Now it can HPKE-seal a secret to `encPub` knowing only this exact code can ever open it. The full flow, including AES-GCM payload encryption with metadata as additional authenticated data, is in the Keychain's [`protocol/crypto.ts`](https://github.com/LIT-Protocol/chipotle/blob/main/lit-agent-keychain/protocol/crypto.ts) and [`actions/secret-common.ts`](https://github.com/LIT-Protocol/chipotle/blob/main/lit-agent-keychain/actions/secret-common.ts).
+The client checks the challenge matches the one it sent, the manifest hash matches the manifest it derived the CID from, and the signature verifies under the identity key for that CID. Now it can HPKE-seal a secret to `encPub` knowing only this exact code can ever open it.
 
 ## Operational rules that fall out of the pattern
 
 - **Request the private key last.** Do every independent check (signatures, windows, policy) *before* calling `getLitActionPrivateKey`. A rejected request should never have touched key material.
 - **Zero buffers in `finally`.** Call `.fill(0)` on key and plaintext `Uint8Array`s. JavaScript strings cannot be erased, so keep secrets in byte arrays where practical.
-- **Return one generic error.** The Keychain actions return `{ ok: false, error: "access_denied" }` for every failure so that callers cannot probe which check tripped.
+- **Return one generic error.** Return `{ ok: false, error: "access_denied" }` for every failure so that callers cannot probe which check tripped.
 - **Updating a secret does not rotate the action key.** Encrypting a new value to the same action leaves its CID and derived key unchanged. Changing the source creates a new identity and requires an explicit migration; it does not disable the old identity or erase old ciphertext.
 - **Group removal is not global retirement.** Removing a CID from a group revokes that group's grant. Other permitted groups, all-actions groups, or wildcard execution keys can still authorize execution of the same source with the same derived key. Deleting your usage key likewise does not prevent another account from executing the source. If you need revocation, design the action to verify current authorization or revocation state from an authenticated source before sensitive operations. Removing a group entry alone cannot retire a derived key.
 - **Version the constant.** Include a protocol version in the manifest so a future template can recognize and migrate old instances.
 - **Keep the fetch budget in mind.** Actions may make up to fifty outbound requests, and responses are capped at 1 MB. See [Limits](/lit-actions/limits).
-
-## Where the Keychain uses this
-
-| Derived action | Constant stamped in | Key used for |
-|---|---|---|
-| **Authority action** | The vault's owner identity (wallet address, passkey public key, or Google subject + client ID) and registry URL | Signing receipts over policy documents after verifying the owner's proof. See [Signed Data in Untrusted Storage](/lit-actions/signed-storage). |
-| **Secret action** (`export` release) | Vault ID, secret ID, the authority action's CID, registry URL | HKDF to X25519 for decrypting that one secret; signing the encrypted response. |
-| **Secret action** (`stripe_balance` release) | Same manifest, different template | Same key derivation, but the template can only call one fixed Stripe endpoint and return bounded numbers. The credential has no export path even for the owner. |
-| **Public-key helper** | Nothing (fixed source) | None. Public discovery only. |
-
-A user's whole vault is therefore *N+1* immutable actions built from three templates, and anyone can regenerate every CID from the public manifests and confirm the exact code that guards each secret.
 
 ## See also
 

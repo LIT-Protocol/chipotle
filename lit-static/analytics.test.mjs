@@ -19,43 +19,43 @@ function browser(hostname, jar = { value: '' }) {
   };
 }
 
-test('marketing → keychain shares a visitor/session and merges only the anonymous identity', () => {
+test('marketing → dashboard shares a visitor/session and merges only the anonymous identity', () => {
   const jar = { value: '' };
   const marketing = browser('litprotocol.com', jar);
   createAnalytics('marketing', marketing).page('/');
-  const keychain = browser('keychain.litprotocol.com', jar);
-  const analytics = createAnalytics('keychain', keychain);
+  const dashboard = browser('dashboard.chipotle.litprotocol.com', jar);
+  const analytics = createAnalytics('dashboard', dashboard);
   analytics.page('sign-in');
   const first = marketing.requests[0].payload.properties;
-  assert.equal(keychain.requests[0].payload.properties.distinct_id, first.distinct_id);
-  assert.equal(keychain.requests[0].payload.properties.$session_id, first.$session_id);
-  analytics.identify('keychain-owner:alice');
-  const identify = keychain.requests[1].payload;
+  assert.equal(dashboard.requests[0].payload.properties.distinct_id, first.distinct_id);
+  assert.equal(dashboard.requests[0].payload.properties.$session_id, first.$session_id);
+  analytics.identify('dashboard-user:alice');
+  const identify = dashboard.requests[1].payload;
   assert.equal(identify.event, '$identify');
   assert.equal(identify.properties.$anon_distinct_id, first.distinct_id);
   analytics.capture('login_completed', { method: 'passkey' });
-  assert.equal(keychain.requests.at(-1).payload.properties.distinct_id, 'keychain-owner:alice');
+  assert.equal(dashboard.requests.at(-1).payload.properties.distinct_id, 'dashboard-user:alice');
 });
 
 test('switching owners does not merge two people and clears old billing groups', () => {
-  const b = browser('keychain.litprotocol.com');
-  const analytics = createAnalytics('keychain', b);
-  analytics.identify('keychain-owner:alice');
-  analytics.group('keychain:' + 'a'.repeat(64));
-  analytics.identify('keychain-owner:bob');
+  const b = browser('dashboard.chipotle.litprotocol.com');
+  const analytics = createAnalytics('dashboard', b);
+  analytics.identify('dashboard-user:alice');
+  analytics.group('dashboard:0x' + 'a'.repeat(40));
+  analytics.identify('dashboard-user:bob');
   const bob = b.requests.at(-1).payload;
-  assert.equal(bob.properties.distinct_id, 'keychain-owner:bob');
-  assert.notEqual(bob.properties.$anon_distinct_id, 'keychain-owner:alice');
+  assert.equal(bob.properties.distinct_id, 'dashboard-user:bob');
+  assert.notEqual(bob.properties.$anon_distinct_id, 'dashboard-user:alice');
   assert.equal(bob.properties.$groups, undefined);
   analytics.reset();
   analytics.capture('login_started');
-  assert.notEqual(b.requests.at(-1).payload.properties.distinct_id, 'keychain-owner:bob');
+  assert.notEqual(b.requests.at(-1).payload.properties.distinct_id, 'dashboard-user:bob');
   assert.equal(b.requests.at(-1).payload.properties.$groups, undefined);
 });
 
 test('outbound events exclude query strings, fragments, input values and error text', () => {
-  const b = browser('keychain.litprotocol.com');
-  const analytics = createAnalytics('keychain', b);
+  const b = browser('dashboard.chipotle.litprotocol.com');
+  const analytics = createAnalytics('dashboard', b);
   analytics.capture('product_operation_failed', { operation: 'secret_create',
     secret: 'plaintext-secret', error: 'error-with-credential', password: 'password-secret' });
   const { options, payload } = b.requests[0];
@@ -82,12 +82,12 @@ test('staging/localhost never send production events or write cookies', () => {
 });
 
 test('blocked storage, malformed cookies and network failures do not break product operations', async () => {
-  const b = browser('keychain.litprotocol.com', { value: 'lit_analytics_v1=not-json' });
+  const b = browser('dashboard.chipotle.litprotocol.com', { value: 'lit_analytics_v1=not-json' });
   b.fetch = () => Promise.reject(new Error('blocked'));
-  const analytics = createAnalytics('keychain', b);
+  const analytics = createAnalytics('dashboard', b);
   assert.doesNotThrow(() => analytics.page('secrets'));
   Object.defineProperty(b, 'document', { get() { throw new Error('blocked'); } });
-  assert.doesNotThrow(() => analytics.identify('keychain-owner:alice'));
+  assert.doesNotThrow(() => analytics.identify('dashboard-user:alice'));
   assert.doesNotThrow(() => analytics.reset());
   await new Promise((resolve) => setImmediate(resolve));
 });
@@ -102,13 +102,6 @@ test('expired sessions rotate while visitor identity persists; duplicate section
   assert.equal(b.requests.length, 1);
   assert.equal(b.requests[0].payload.properties.distinct_id, anonymous);
   assert.notEqual(b.requests[0].payload.properties.$session_id, session);
-});
-
-test('keychain copy stays byte-identical to the shared browser client', () => {
-  for (const name of ['analytics.js', 'analytics.d.ts']) {
-    assert.equal(readFileSync(new URL(name, import.meta.url), 'utf8'),
-      readFileSync(new URL('../lit-agent-keychain/web/src/' + name, import.meta.url), 'utf8'));
-  }
 });
 
 test('docs script is regenerated from the shared client and tracks Mintlify navigation', async () => {

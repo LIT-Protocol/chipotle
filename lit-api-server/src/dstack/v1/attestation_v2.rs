@@ -256,8 +256,6 @@ mod tests {
         assert!(other.map(|k| &k != key.verifying_key()).unwrap_or(true));
     }
 
-    /// Cross-language vector: lit-agent-keychain/tests/attestation-v2.test.ts
-    /// verifies this exact signature with the SDK's verifier.
     #[test]
     fn statement_vector_matches_the_sdk_fixture() {
         let key = SigningKey::from_slice(&KEY).unwrap();

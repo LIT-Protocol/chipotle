@@ -95,26 +95,13 @@
             ]
           }
         ]
-      },
-      {
-        "tab": "Lit Agent Keychain",
-        "pages": [
-          "keychain/index",
-          "keychain/quickstart",
-          {
-            "group": "Guides",
-            "pages": [
-              "keychain/agents",
-              "keychain/connected-services",
-              "keychain/sign-in-and-recovery",
-              "keychain/security"
-            ]
-          }
-        ]
       }
     ]
   },
   "redirects": [
+    { "source": "/keychain", "destination": "https://keychain.litprotocol.com/", "permanent": false },
+    { "source": "/keychain/sign-in-and-recovery", "destination": "https://github.com/LIT-Protocol/chipotle/blob/3fe70ba23a73320f1c3d88292b36cb60192c3fa1/docs/keychain/sign-in-and-recovery.mdx", "permanent": false },
+    { "source": "/keychain/:slug*", "destination": "https://keychain.litprotocol.com/", "permanent": false },
     { "source": "/v2/accessControl/intro", "destination": "/lit-actions/migration/encryption" },
     { "source": "/v2/whatIsLit", "destination": "/" },
     { "source": "/v2/:slug*", "destination": "/" },

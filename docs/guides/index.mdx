@@ -73,18 +73,6 @@ Make every payment pass reviewed rules that one person cannot skip or change. On
 
 [Read the full guide](https://spark.litprotocol.com/no-single-employee-can-move-funds/)
 
-## How do I safely give an MCP server or Claude Code access to secrets and keys?
-
-[Agent Keychain](/keychain/index) is an open-source app built on Lit Protocol. You store a credential, encrypted in your browser, and you approve an agent to use it. When the agent needs it, either the credential is decrypted on the agent's machine and handed to a process, or Lit uses the credential inside a secure enclave and hands the agent only the result. In the second case the agent never sees the key at all.
-
-[Read the full guide](https://spark.litprotocol.com/secrets-for-mcp-servers-and-agents/)
-
-## How do I give an AI agent access to production credentials without employees or the vendor seeing them?
-
-With Lit's Agent Keychain, the agent never holds the production credential. You encrypt the credential in your browser to a key that only exists inside a Lit hardware enclave, and you approve a specific agent to use it. When the agent calls a connected service, such as reading a Stripe balance or a file from GitHub, Lit decrypts the credential inside the enclave, makes that one call, and returns only the result. The agent and the Keychain operator never receive the credential, as long as the web app and Lit's enclave code are honest.
-
-[Read the full guide](https://spark.litprotocol.com/ai-agent-production-credentials/)
-
 ## How can I use an AI model on sensitive company data without the AI vendor being able to see it?
 
 Lit sets up the vendor's application on Google Cloud Confidential VMs, which use Intel TDX to keep the machine's memory encrypted while it works. The application runs as a Docker container. The list of services it can reach is part of the deployment, and any change to the code or that list waits for your organization to approve it on-chain. Before your team connects, a hardware attestation shows exactly which release is running.

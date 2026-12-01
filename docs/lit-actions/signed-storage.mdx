@@ -17,8 +17,6 @@ Agent ──signed request──▶ Secret action ──fetch──────�
                         use key, return signed + encrypted result
 ```
 
-This is how the [Lit Agent Keychain](https://github.com/LIT-Protocol/chipotle/tree/main/lit-agent-keychain) stores ciphertext, access policies, and recovery credentials in ordinary PostgreSQL with no trusted operator. This page extracts the pattern so you can use it for your own records.
-
 ## The three roles
 
 | Role | What it is | Trusts |
@@ -69,7 +67,7 @@ async function main({ document, proof }) {
     const doc = policySchema.parse(document);
     if (doc.vaultId !== MANIFEST.vaultId) throw new Error();
 
-    // 2. Verify the real-world authorization. In the Keychain this is an EIP-712
+    // 2. Verify the real-world authorization. For example, verify an EIP-712
     //    wallet signature, a WebAuthn assertion, or a Google ID token whose nonce
     //    commits to a locally held session key. The proof must commit to
     //    digest(document) so it cannot be reused for a different object.
@@ -99,7 +97,7 @@ async function main({ document, proof }) {
 Store the result as `{ document, receipt }`. The document stays plaintext JSON your app can query and index; the receipt travels with it.
 
 <Note>
-The example uses `signMessage` (EIP-191) because `ethers` is a runtime global and any EVM tool can verify it. The Keychain instead signs `sha256(canonical(payload))` directly with secp256k1 via `@noble/curves`, which yields a compact 64-byte signature verifiable in Rust with no Ethereum dependency. Either works; pick one and pin it in the `domain` string.
+The example uses `signMessage` (EIP-191) because `ethers` is a runtime global and any EVM tool can verify it. Pin the signature scheme in the `domain` string.
 </Note>
 
 ## Step 3: Consumers fetch and verify at runtime
@@ -152,7 +150,7 @@ async function main(params) {
 Three things to notice:
 
 - **Every claim in the request is checked against the signed document.** The requester says "policy hash X, envelope hash Y, my key Z, operation W". The action confirms the signed policy has that hash, lists that key, permits that operation, and covers that envelope. Storage cannot substitute a different policy without the hash check failing.
-- **Fetch fails closed.** Timeouts, redirects, oversized bodies, non-2xx statuses, and schema failures all deny. The Keychain caps registry responses at 256 KB. Remember an action gets [fifty outbound requests](/lit-actions/limits) and ten key operations per execution.
+- **Fetch fails closed.** Timeouts, redirects, oversized bodies, non-2xx statuses, and schema failures all deny. Remember an action gets [fifty outbound requests](/lit-actions/limits) and ten key operations per execution.
 - **The key is requested last** and the expiry is re-checked immediately before use, because fetches take real time.
 
 ## Step 4: Sign the request too
@@ -173,7 +171,7 @@ const request = {
 const signedRequest = { request, signature: ed25519.sign(sha256(canonical(request)), agentKey) };
 ```
 
-Inside the action: parse strictly, verify the Ed25519 signature under `request.agentPublicKey`, and require a short window (the Keychain allows at most 120 seconds of lifetime and rejects requests whose issue time is more than 30 seconds in the future). The `nonce` and window bound replay; the hashes bind the request to one exact policy and one exact ciphertext.
+Inside the action: parse strictly, verify the Ed25519 signature under `request.agentPublicKey`, and require a short window (for example, a 120-second lifetime with at most 30 seconds of clock skew). The `nonce` and window bound replay; the hashes bind the request to one exact policy and one exact ciphertext.
 
 ## Step 5: Sign and encrypt the response
 
@@ -195,7 +193,7 @@ Be precise about the residual trust, because it shapes your design.
 | Add a grant for a key the issuer never signed for | Delete records (make you rely on your own backups) |
 | Change which issuer a consumer trusts | Observe plaintext metadata (names, public keys, timing) |
 
-The rollback row is the one to design around. The Keychain accepts it explicitly, and bounds it with two rules:
+The rollback row is the one to design around. Two rules can bound that risk:
 
 - **Finite windows on anything that grants access.** Agent policies expire in 30 days by default and 90 at most. A rolled-back grant is therefore a bounded exposure, not a permanent one.
 - **Epoch and previous-hash chaining.** Each new policy carries `epoch: n+1` and `previousHash: digest(previous)`. The API enforces the chain on write so concurrent editors get a clean conflict instead of clobbering each other. This is an honesty check on the operator's own writes, **not** rollback protection: a dishonest operator can still serve epoch 3 after epoch 4 exists.
@@ -211,7 +209,7 @@ If you need real rollback protection, anchor the latest document hash somewhere 
 | Privacy | Metadata visible only to the operator | Public |
 | Rollback protection | No (unless anchored) | Yes |
 | Availability | Your uptime | Chain uptime |
-| Payload size | Kilobytes fine (16 KB ciphertexts in the Keychain) | Expensive above a few hundred bytes |
+| Payload size | Suitable for kilobyte-sized payloads | Expensive above a few hundred bytes |
 
 Most policy and ciphertext data belongs off-chain and signed. Anchor a hash on-chain only for the records where a rollback would be catastrophic.
 
@@ -232,5 +230,3 @@ Most policy and ciphertext data belongs off-chain and signed. Anchor a hash on-c
 
 - [Derived Actions](/lit-actions/derived-actions) — how the issuer CID gets stamped into each consumer so the trust link is part of the code.
 - [Action-Identity Signing](/lit-actions/patterns#action-identity-signing--immutable-proofs) — the primitive this builds on.
-- [Keychain security contract](https://github.com/LIT-Protocol/chipotle/blob/main/lit-agent-keychain/SECURITY.md) — the full statement of what the cryptography enforces and what the operator can still do.
-- [`actions/authority.ts`](https://github.com/LIT-Protocol/chipotle/blob/main/lit-agent-keychain/actions/authority.ts) and [`actions/secret-common.ts`](https://github.com/LIT-Protocol/chipotle/blob/main/lit-agent-keychain/actions/secret-common.ts) — production issuer and consumer actions.
