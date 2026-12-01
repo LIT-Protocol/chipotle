@@ -6,7 +6,11 @@ export default defineRailway(() => {
   const LitAgentKeychain = service("Lit Agent Keychain", {
     source: github("LIT-Protocol/chipotle", {
       branch: "main",
-      checkSuites: true,
+      // Autodeploy does not wait for GitHub checks. Public main also runs the
+      // Chipotle staging deploy, which takes over half an hour and is
+      // unrelated to this service; a slow or failed run there held back or
+      // skipped Keychain deploys.
+      checkSuites: false,
     }),
     build: {
       buildEnvironment: "V3",
