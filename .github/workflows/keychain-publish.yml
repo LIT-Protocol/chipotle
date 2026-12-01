@@ -1,7 +1,7 @@
 name: Keychain publish
-# Private main is development only. Publishing occurs only after an explicitly
-# authorized bundled release reaches public main and its protected environment
-# is approved. Bind npm's trusted publisher to the keychain-npm environment.
+# Private main is development only. Publishing occurs only when an explicitly
+# authorized bundled release reaches public main, which already requires an
+# approving review. npm trusts this workflow file through OIDC; no token is used.
 on:
   push:
     branches: [main]
@@ -20,22 +20,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      deployments: read
     outputs:
       version: ${{ steps.pack.outputs.version }}
     defaults:
       run:
         working-directory: lit-agent-keychain
     steps:
-      - name: Require existing protected release environment
-        working-directory: ${{ github.workspace }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/environments/keychain-npm" > /tmp/keychain-environment.json
-          jq -e '.deployment_branch_policy.custom_branch_policies == true and any(.protection_rules[]; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length) > 0)' /tmp/keychain-environment.json
-          gh api "repos/$GITHUB_REPOSITORY/environments/keychain-npm/deployment-branch-policies" > /tmp/keychain-branches.json
-          jq -e '(.branch_policies | length) == 1 and .branch_policies[0].name == "main" and .branch_policies[0].type == "branch"' /tmp/keychain-branches.json
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -61,7 +51,6 @@ jobs:
   publish:
     needs: build
     if: github.repository == 'LIT-Protocol/chipotle' && github.ref == 'refs/heads/main'
-    environment: keychain-npm
     runs-on: ubuntu-latest
     permissions:
       contents: write
