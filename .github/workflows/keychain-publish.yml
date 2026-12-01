@@ -79,7 +79,7 @@ jobs:
             test "$actual" = "$expected" || { echo '::error::Existing version differs from this artifact; refusing to tag'; exit 1; }
           else
             grep -q 'E404' registry-error.txt || { cat registry-error.txt; exit 1; }
-            npm publish release/keychain.tgz --access public --ignore-scripts --registry https://registry.npmjs.org/
+            npm publish ./release/keychain.tgz --access public --ignore-scripts --registry https://registry.npmjs.org/
           fi
           for attempt in $(seq 1 40); do
             if npm view "$spec" version --registry https://registry.npmjs.org/ >/dev/null; then
