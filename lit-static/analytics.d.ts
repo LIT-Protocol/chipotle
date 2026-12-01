@@ -9,6 +9,6 @@ export interface Analytics {
   reset(): void;
 }
 export function createAnalytics(
-  product: "marketing" | "dashboard" | "keychain",
+  product: "marketing" | "dashboard" | "docs",
   browser?: typeof globalThis,
 ): Analytics;

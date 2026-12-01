@@ -17,7 +17,6 @@ ${client}
 const analytics = createAnalytics("docs");
 const destinations = {
   "dashboard.chipotle.litprotocol.com": "dashboard",
-  "keychain.litprotocol.com": "keychain",
   "litprotocol.com": "marketing",
   "www.litprotocol.com": "marketing",
 };
@@ -36,10 +35,9 @@ document.addEventListener("click", (event) => {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const targets = [resolve(root, 'lit-agent-keychain/web/src')];
   // Pass the marketing checkout explicitly; it is a separate repository.
-  if (process.argv[2]) targets.push(resolve(process.argv[2], 'src/lib'));
-  for (const target of targets) {
+  if (process.argv[2]) {
+    const target = resolve(process.argv[2], 'src/lib');
     mkdirSync(target, { recursive: true });
     for (const name of ['analytics.js', 'analytics.d.ts']) {
       copyFileSync(resolve(root, 'lit-static', name), resolve(target, name));

@@ -7,7 +7,6 @@ The upstream wrapper discards blocks produced by `FileAdder::push` and unwraps
 by `push`, notably for a 262144-byte file. Retain the last CID from both stages.
 The underlying UnixFS algorithm and parameters are unchanged.
 
-The Keychain, API server, Actions, and Core Cargo roots patch this dependency to
-this directory. `lit-agent-keychain/tests/protocol.rs` compares boundary/multichunk
-results with independent JavaScript UnixFS vectors. Remove the patch only when an
-upstream version passes those vectors.
+The API server, Actions, and Core Cargo roots patch this dependency to this
+directory. Before removing the patch, verify boundary and multichunk inputs
+against independent UnixFS vectors.

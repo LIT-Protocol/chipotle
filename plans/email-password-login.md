@@ -36,7 +36,7 @@ These findings come from this checkout; they do not constitute an inspection of 
 | Development frontend | [`deploy-static.yml`](../.github/workflows/deploy-static.yml) deploys `main` to `lit-static-dev` and `next` to `lit-static-next`. **Both inject the staging API URL** `https://test.chipotle.litprotocol.com`. A main-branch push is not a production frontend release. |
 | Public address | The root README identifies `https://dashboard.chipotle.litprotocol.com/dapps/dashboard/`. Confirm its custom-domain binding in Cloudflare before any cutover. |
 | API hosting | The Rust API runs in Phala/dstack, separately from the static frontend; see [`docker-compose.phala.yml`](../docker-compose.phala.yml). |
-| Other services | `lit-payments`, `lit-triggers`, and `lit-agent-keychain` have Railway configuration and Postgres usage. Their files establish deployment conventions, not proof of current live capacity or backup settings. |
+| Other services | `lit-payments` and `lit-triggers` have Railway configuration and Postgres usage. Their files establish deployment conventions, not proof of current live capacity or backup settings. |
 
 ## UX and identity semantics
 

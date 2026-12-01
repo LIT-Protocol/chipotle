@@ -1,4 +1,4 @@
-// Shared browser analytics transport. Synced to Keychain, the docs site, and the
+// Shared browser analytics transport. Synced to the docs site and the
 // marketing repo by scripts/sync-product-analytics.mjs. No remote executable
 // code or DOM capture.
 const TOKEN = "phc_CC3jC8wKzwQwgPjkt8jajRMXnoGutewKf8zxGQohCX2C";
@@ -7,7 +7,6 @@ const COOKIE = "lit_analytics_v1";
 const PRODUCTION = {
   marketing: ["litprotocol.com", "www.litprotocol.com"],
   dashboard: ["dashboard.chipotle.litprotocol.com"],
-  keychain: ["keychain.litprotocol.com"],
   docs: ["developer.litprotocol.com"],
 };
 const FIELDS = new Set([
@@ -62,7 +61,7 @@ export function createAnalytics(product, browser = globalThis) {
           UUID.test(candidate.session) &&
           Number.isFinite(candidate.at) &&
           (!candidate.person ||
-            /^(dashboard-user:|wallet:|keychain-owner:)[a-zA-Z0-9_-]{1,128}$/.test(
+            /^(dashboard-user:|wallet:)[a-zA-Z0-9_-]{1,128}$/.test(
               candidate.person,
             ))
         )
@@ -196,7 +195,7 @@ export function createAnalytics(product, browser = globalThis) {
     identify(id, properties = {}) {
       if (
         !enabled() ||
-        !/^(dashboard-user:|wallet:|keychain-owner:)[a-zA-Z0-9_-]{1,128}$/.test(
+        !/^(dashboard-user:|wallet:)[a-zA-Z0-9_-]{1,128}$/.test(
           id,
         )
       )
@@ -233,7 +232,7 @@ export function createAnalytics(product, browser = globalThis) {
       }
     },
     group(id) {
-      if (!/^(dashboard:0x[0-9a-f]{40}|keychain:[0-9a-f]{64})$/.test(id))
+      if (!/^dashboard:0x[0-9a-f]{40}$/.test(id))
         return;
       if (account === id) return;
       account = id;
