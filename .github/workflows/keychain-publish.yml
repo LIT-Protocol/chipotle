@@ -66,6 +66,7 @@ jobs:
           name: keychain-release
           path: release
       - name: Publish verified artifact using OIDC only
+        id: publish
         env:
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
           NPM_CONFIG_PROVENANCE: 'true'
@@ -80,6 +81,7 @@ jobs:
           else
             grep -q 'E404' registry-error.txt || { cat registry-error.txt; exit 1; }
             npm publish ./release/keychain.tgz --access public --ignore-scripts --registry https://registry.npmjs.org/
+            echo 'published=true' >>"$GITHUB_OUTPUT"
           fi
           for attempt in $(seq 1 40); do
             if npm view "$spec" version --registry https://registry.npmjs.org/ >/dev/null; then
@@ -93,10 +95,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          PUBLISHED: ${{ steps.publish.outputs.published }}
         run: |
           tag="keychain-sdk-v$RELEASE_VERSION"
           if existing=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha 2>/dev/null); then
-            test "$existing" = "$GITHUB_SHA" || { echo '::error::Release tag points to a different commit'; exit 1; }
+            if [ "$existing" = "$GITHUB_SHA" ]; then
+              echo "$tag already points to this commit"
+            elif [ "$PUBLISHED" = 'true' ]; then
+              echo '::error::Release tag points to a different commit'; exit 1
+            else
+              # A later commit that leaves the package unchanged: the version
+              # was released and tagged earlier, and the artifact built here
+              # matched the registry copy byte for byte.
+              echo "$tag already released at $existing; nothing to tag"
+            fi
           else
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA"
           fi
