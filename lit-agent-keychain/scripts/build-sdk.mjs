@@ -72,12 +72,28 @@ for (const file of ["schema.d.ts", "shape.d.ts"]) {
   );
 }
 await writeFile(`${vendored}/LICENSE`, await readFile(`${library}/LICENSE`));
+await mkdir("sdk/dist/types/core-sdk", { recursive: true });
+await writeFile(
+  "sdk/dist/types/core-sdk/attestation.d.ts",
+  await readFile("node_modules/@lit-protocol/core-sdk/attestation.d.ts"),
+);
 for (const file of await readdir("sdk/dist/types", { recursive: true })) {
   if (!file.endsWith(".d.ts")) continue;
   const filePath = "sdk/dist/types/" + file;
   await writeFile(
     filePath,
     (await readFile(filePath, "utf8"))
+      .replaceAll(
+        "@lit-protocol/core-sdk/attestation",
+        "./" +
+          path
+            .relative(
+              path.dirname(filePath),
+              "sdk/dist/types/core-sdk/attestation.js",
+            )
+            .split(path.sep)
+            .join("/"),
+      )
       .replaceAll(
         "@lit-protocol/agent-keychain-library/schema",
         "./" +

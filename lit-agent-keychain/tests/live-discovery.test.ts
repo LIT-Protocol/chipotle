@@ -8,7 +8,10 @@ import { nowSeconds, randomId, verifyAgent } from "../protocol/crypto.ts";
 test("live discovery signs only a bounded service-bound challenge, never a private key", async () => {
   const identity = Keychain.generateKey();
   const url = "http://localhost:55441";
-  const client = new LiveKeychain(identity.privateKey, { serviceUrl: url });
+  const client = new LiveKeychain(identity.privateKey, {
+    serviceUrl: url,
+    allowedVaultIds: ["a".repeat(64)],
+  });
   const original = globalThis.fetch;
   let requests = 0;
   globalThis.fetch = async (input, init) => {
@@ -56,7 +59,10 @@ for (const field of [
   test(`refuses malformed discovery challenge: ${field}`, async () => {
     const identity = Keychain.generateKey();
     const url = "http://localhost:55441";
-    const client = new LiveKeychain(identity.privateKey, { serviceUrl: url });
+    const client = new LiveKeychain(identity.privateKey, {
+      serviceUrl: url,
+      allowedVaultIds: ["a".repeat(64)],
+    });
     const original = globalThis.fetch;
     let calls = 0;
     globalThis.fetch = async () => {
@@ -119,6 +125,24 @@ test("live client reuses one Lit connection per execution key", () => {
       /does not match/,
     );
   } finally {
+    client.destroy();
+  }
+});
+
+test("an agent that trusts no vault is told how to, without contacting discovery", async () => {
+  const client = new LiveKeychain(Keychain.generateKey().privateKey);
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error("unexpected network request");
+  };
+  try {
+    await assert.rejects(client.list(), (error: Error) => {
+      assert.equal(error.name, "NoTrustedVaultsError");
+      assert.match(error.message, /keychain trust <identity-file> <vault-id>/);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = original;
     client.destroy();
   }
 });

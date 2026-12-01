@@ -1,7 +1,8 @@
 // Site chrome and the home page intro. The explanatory material (how it works,
 // FAQ, security model, pricing detail) lives on developer.litprotocol.com so
 // this page can stay small: a short introduction beside the sign-in surface.
-import React from "react";
+import React, { useState } from "react";
+import { analyticsAllowed, setAnalyticsAllowed } from "./product-analytics.ts";
 
 export const REPO_URL =
   "https://github.com/LIT-Protocol/chipotle/tree/main/lit-agent-keychain";
@@ -87,6 +88,7 @@ export function Intro() {
 }
 
 export function LandingFooter({ contactEmail }: { contactEmail: string }) {
+  const [allowAnalytics, setAllowAnalytics] = useState(analyticsAllowed);
   return (
     <footer className="site-footer">
       <div>© {new Date().getFullYear()} Lit Protocol</div>
@@ -98,8 +100,24 @@ export function LandingFooter({ contactEmail }: { contactEmail: string }) {
         <a href="/SKILL.md">SKILL.md</a>
         <a href="/llms.txt">llms.txt</a>
         <a href="/SECURITY.md">Security</a>
+        <a href="mailto:security@litprotocol.com">Report a vulnerability</a>
+        <a href="https://www.litprotocol.com/legal/terms-of-service">Terms</a>
+        <a href="https://www.litprotocol.com/legal/privacy-policy">Privacy</a>
+        <a href="/PRIVACY.md">Keychain data & cookies</a>
         <a href={`mailto:${encodeURIComponent(contactEmail)}`}>Support</a>
       </div>
+      <label className="analytics-choice">
+        <input
+          type="checkbox"
+          checked={allowAnalytics}
+          onChange={(e) => {
+            setAllowAnalytics(e.target.checked);
+            setAnalyticsAllowed(e.target.checked);
+          }}
+        />
+        Allow optional PostHog analytics (wallet/vault identifiers and a shared
+        one-year cookie). You can turn this off at any time.
+      </label>
     </footer>
   );
 }

@@ -41,8 +41,8 @@ release yourself.
 
 Before execution requests to the configured production origin, the SDK, CLI and MCP server verify remote attestation and fail closed:
 
-1. Parse the Intel TDX quote from the endpoint and verify its ECDSA-P256 chain up to a pinned Intel SGX Root CA key.
-2. Replay the dstack event log and require RTMR0-3 to match the quote.
+1. Fetch nonce-bound evidence from the endpoint and verify its signature chain up to a pinned hardware root: AMD's for the default endpoint (`api2.chipotle.litprotocol.com`, AMD SEV-SNP), Intel's for the earlier Intel TDX endpoint (`api.chipotle.litprotocol.com`, which retires December 31, 2026).
+2. Check the measured boot: the launch measurement on AMD, or the dstack event log replayed into RTMR0-3 on Intel.
 3. Require the measured app id to be the pinned Lit application and the measured compose hash to equal the served compose file, with every container image digest-pinned.
 4. Confirm on Base that the compose hash and OS image are whitelisted in the governance contracts controlled by the Lit Safe multisig.
 5. In Node, bind the live TLS certificate to the enclave through the ingress evidence quote.

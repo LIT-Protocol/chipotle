@@ -30,6 +30,7 @@ pub fn build(cfg: Config, pool: PgPool, lit: Chipotle, stripe: Stripe) -> Rocket
             "/",
             routes![
                 health,
+                security_txt,
                 crate::discovery::challenge,
                 crate::discovery::discover,
                 config,
@@ -38,6 +39,8 @@ pub fn build(cfg: Config, pool: PgPool, lit: Chipotle, stripe: Stripe) -> Rocket
                 auth::passkey_lookup,
                 auth::login,
                 auth::logout,
+                crate::account_controls::delete_vault,
+                crate::account_controls::logout_everywhere,
                 auth::me,
                 crate::two_factor::status,
                 crate::two_factor::challenge,
@@ -76,9 +79,23 @@ pub fn build(cfg: Config, pool: PgPool, lit: Chipotle, stripe: Stripe) -> Rocket
         .mount("/", FileServer::from(web_dir).rank(20))
         .register("/", catchers![errors])
 }
+#[get("/.well-known/security.txt")]
+async fn security_txt(cfg: &State<Config>) -> Result<NamedFile, Status> {
+    NamedFile::open(std::path::Path::new(&cfg.web_dir).join(".well-known/security.txt"))
+        .await
+        .map_err(|_| Status::NotFound)
+}
 #[get("/health")]
-fn health() -> &'static str {
-    "ok"
+async fn health(pool: &State<PgPool>) -> Result<&'static str, Status> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sqlx::query("SELECT 1").execute(pool.inner()),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok("ok"),
+        _ => Err(Status::ServiceUnavailable),
+    }
 }
 #[get("/api/config")]
 fn config(cfg: &State<Config>) -> Json<Value> {
@@ -124,6 +141,9 @@ impl Fairing for Headers {
         // are provider-specific; the action bundles remain entirely local.
         res.set_header(Header::new("Content-Security-Policy","default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com; frame-src https://accounts.google.com https://verify.walletconnect.com https://verify.walletconnect.org; connect-src 'self' https: wss:; img-src 'self' data: https:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"));
         if let Some(cfg) = req.rocket().state::<Config>() {
+            if cfg.public_base_url.starts_with("https://") {
+                res.set_header(Header::new("Strict-Transport-Security", "max-age=31536000"));
+            }
             if let Some(csp) = res.headers().get_one("Content-Security-Policy") {
                 let csp = csp.replace(
                     "connect-src 'self' https: wss:",

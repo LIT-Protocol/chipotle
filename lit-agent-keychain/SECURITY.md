@@ -1,3 +1,9 @@
+## Report a vulnerability
+
+Email [security@litprotocol.com](mailto:security@litprotocol.com). Do not post
+secret material or vulnerability details in a public issue. See the repository's
+coordinated disclosure policy and `/.well-known/security.txt`.
+
 # Keychain security contract
 
 ## What the cryptography enforces
@@ -84,6 +90,14 @@ discovery cannot replace. Every live list/get/use discovers again. Exact
 `vaultId/secretId` IDs avoid cross-vault confusion; ambiguous names fail. The
 unchanged Lit action remains the final owner/agent authorization boundary.
 
+An agent names the vaults it accepts (`allowedVaultIds`, set with `keychain trust`)
+and discovery returns grants from those vaults only; the client filters the answer
+again, so a registry that ignored the list gains nothing. An owner the agent never
+accepted cannot place a secret, or a secret's name, in front of it. A client that
+sends no list predates vault acceptance and is refused with `426`
+`update_keychain_client_then_trust_vault` rather than answered. Trusting a vault is
+trusting its owner: they choose the names and values handed to the agent.
+
 These billing keys are deliberately reusable, not new access authority. A former
 agent retaining one can consume sponsored execution for that vault until rotation,
 but an honest policy lookup still denies revoked secret access. Rotation is picked
@@ -93,8 +107,15 @@ below. Discovery never mints a grant and is not exactly-once execution.
 Challenges have per-minute global (10,000) and peer (600) issuance/verification
 budgets, a 60-second TTL and expiry cleanup on issuance. Global checks precede
 peer budget rows; existing budget expiry cleanup applies. JSON bodies retain the
-service's 256 KiB cap. Queries are limited to 1,001 candidates and reject above
-1,000 rather than hiding additions through truncation. Responses are `no-store`;
+service's 256 KiB cap. At most 100 vaults can be named, and a response carries at
+most 1,000 active, verified grants: more is rejected rather than truncated.
+
+"Peer" is the client address the hosting edge supplies in a single `X-Real-IP`
+header, or the TCP peer when that header is absent or malformed. The service
+must only be reachable through an edge that overwrites this header: exposed
+directly, a caller could choose its own rate-limit bucket. Per-peer limits are
+abuse controls, not an authorization boundary. `PEER_LIMIT_MULTIPLIER` scales
+them. Responses are `no-store`;
 agents must not log billing bootstrap responses. Discovery has the same documented
 operator-rollback trust as policy lookup. Revocation applies on the next request,
 not already received plaintext or already-authorized in-flight operations.
@@ -163,8 +184,11 @@ The operator can withhold updates, serve an older valid record, restore a disabl
 agent/vault or retired version, or restore a previously approved owner credential.
 Revision/hash chains give honest concurrency checks, not rollback protection.
 
-Rollback does not create a new agent identity or extend signed expiry. A requester
-still needs an allowed private key. An operator colluding with a formerly allowed
+Policy rollback does not create a new agent identity or extend signed expiry. A requester
+still needs an allowed private key. Rolling back the owner set is stronger: an
+operator who serves an earlier credentials record (or none) re-admits whoever that
+record names, and such an owner can then approve new agents and new expiries. A
+removed owner is therefore removed only for as long as the registry is honest. An operator colluding with a formerly allowed
 agent can restore that agent's prior access while the old permission remains valid.
 Owner credential membership may be indefinite. Access policies default to 30 days and
 the owner chooses their lifetime, including none; a longer lifetime widens the window
@@ -234,6 +258,28 @@ to forge. A session holder can therefore deny service, which the operator can al
 do by withholding data; it cannot grant anything. Nothing remains for the operator to
 roll back to. An owner who kept an encrypted backup can restore the secret deliberately.
 
+## Account controls
+
+Deleting a vault is irreversible, so a session cookie is not enough. It requires a
+fresh owner approval of a single-use challenge bound to that session and to the
+deletion operation, signed by a release that authenticates the vault's current
+owner set, and a current authenticator or recovery code when two-factor login is
+on. Execution-key rotation and "sign out everywhere" are session operations: they
+grant nothing. Signing out everywhere ends Keychain sessions and pending sign-ins;
+it cannot end a Google device approval held in another browser, which stays valid
+for owner approvals until its own expiry or until that owner is removed.
+
+Deletion leaves one marker for a vault whose owner set had changed: the digest
+of the final credentials record. Afterwards `/auth/restore-credentials` accepts
+only that exact record, so reopening such a vault takes the backup made before
+deletion. A vault that never changed owners leaves no marker.
+
+Workflows that hold a database connection across a Lit or Stripe call are admitted
+through small fixed pools per class (owner requests, Stripe webhooks, the
+reconciliation worker), after the caller's rate limit and request validation. A
+caller waits briefly for a slot and is otherwise told to retry
+(`remote_work_busy_retry`); no class can exhaust the pool or starve another.
+
 ## Encryption protocol
 
 Canonical JSON sorts ASCII property names and permits only safe integer numbers.
@@ -264,25 +310,29 @@ Names, public identities, permissions and traffic metadata are not encrypted.
 ## Authority releases
 
 The immutable authorization action is released in versions, and every released
-version is kept forever in `actions/archive/` (content-addressed, append-only; the
-build refuses to run if an archived file is missing or altered). A vault's identity is
+version is kept forever in `actions/archive/` (content-addressed, append-only).
+`actions/catalog.lock.json` records every released hash per template in release
+order, and the build refuses to run if an archived file is missing, altered, or
+present without being a recorded release, since every archived authority is an
+accepted signer. A vault's identity is
 the hash of its owner document, not of any code, so a vault keeps working across
 releases:
 
 - The API accepts a sign-in receipt from any released authority version bound to the
   vault's owner document and able to verify its selected credentials. The version that verifies is recorded for the vault
   (`kc_vault_authorities`) and granted to its execution group the first time it is
-  used. The vault's current authority only ever moves to a newer release.
+  used. The vault's current authority only ever moves to a newer release, by the
+  recorded release order rather than anything derived from the hashes.
 - Each secret pins the authority release that approved it. Policy updates, rotations
   and restores for that secret are verified, by the API and by the secret action
   itself, under exactly that release. Clients run the pinned release's bytes,
   fetched by hash from `/api/templates/<sha256>` and checked against the hash list
   compiled into the client, so the registry cannot introduce a release the client was
   not built to trust.
-- New secrets pin the release that verifies the selected credentials (the client's
-  default release for a fresh vault). Sign-in and owner-set
-  changes use the release that verifies the selected credentials. Without a
-  credentials policy, sign-in tries the newest release first.
+- New secrets pin the client's current release, which verifies its explicitly
+  pinned predecessor credentials. Sign-in and owner-set changes use a release
+  that can verify the selected credentials. Without a credentials policy, sign-in
+  tries the newest release first.
 
 Credentials (the vault's owner set) remain bound to the release that approved
 them. A non-null credentials policy that the current action cannot verify denies
@@ -290,9 +340,11 @@ authorization; only an explicit null state permits root bootstrap. The API also
 requires login and credential-replacement receipts to use a key that verifies the
 currently selected credentials, under the vault transaction lock.
 
-Existing owners continue using the release that signed their credentials.
-Cross-release credential migration is deliberately disabled until a protocol can
-verify predecessor receipts and preserve current-owner authorization.
+Existing owners use an authority that can verify the selected credentials.
+The new authority verifies receipts from its explicitly pinned predecessor
+releases; unsupported releases fail closed. Credential migration must also
+preserve compatibility with every existing secret, so legacy secrets can keep
+the vault on their credential signer until the documented cutover.
 Secret mutations also require a session issued through credentials-gated login,
 including completion of a pending 2FA login. Credential replacement invalidates
 existing sessions, pending 2FA logins, and outstanding owner challenges, preventing
@@ -394,3 +446,18 @@ infrastructure access. Runtime security and derivation-root continuity across pr
 restarts/upgrades remain Chipotle trust assumptions, with infrastructure qualification
 owned by the platform. Retain an independent recovery copy of the original strict-mode
 credential.
+
+### Catalog review
+
+Catalog source lint is a heuristic, not a JavaScript sandbox. Aliasing, prototype
+mutation, and access to ambient capabilities can bypass textual checks. Every
+library pin and generated template diff requires human security review; pinned
+hashes provide integrity, not proof that action code is safe.
+
+Login and credential updates require the signing authority key to verify the
+current credential receipt under the vault lock.
+
+Live discovery trusts only explicitly configured local vault IDs. The server
+filters by those IDs before loading grants; clients also filter responses. This
+is a local trust decision, not proof of permission to decrypt. Action receipts
+and policy verification remain required.

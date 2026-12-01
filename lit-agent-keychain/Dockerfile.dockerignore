@@ -4,6 +4,9 @@
 !vendor/
 !vendor/ipfs-hasher/
 !vendor/ipfs-hasher/**
+!vendor/ref-swap/
+!vendor/ref-swap/**
+vendor/ref-swap/target
 **/target
 **/node_modules
 **/.env

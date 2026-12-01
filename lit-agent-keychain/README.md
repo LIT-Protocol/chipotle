@@ -34,21 +34,13 @@ The requester still needs an authorized agent key. See [SECURITY.md](SECURITY.md
 
 ## SDK release coordination
 
-This source prepares SDK **2.3.1**, a dependency patch. The SDK's zod goes
-from 4.3.6 to 4.6.7, both bundled and declared, for GHSA-mrhx-c7xc-m3w5: an
-oversized array could exhaust memory during validation before its length
-check ran. The API, CLI, MCP and checks are unchanged from 2.3.0, with one
-validation difference. zod 4.5+ counts string length in code points, not
-UTF-16 units, so the client now accepts emoji-heavy text up to the limit in
-code points: a grant label of 65 to 128 emoji, say, or a Slack message over
-4,000 UTF-16 units. The actions still count UTF-16 units and reject such
-text; the request now fails there instead of in the client.
-
-It is not a template release: the catalog lock and archived templates do not
-change. Templates still bundle zod 4.3.6 through the `zod-action-templates`
-alias (see `scripts/build-actions.ts`). Moving them to a new zod would be a
-template release (see 2.2.1), and agents would need a new SDK to read secrets
-created after it.
+This source prepares SDK **2.4.1** and a new authority/template release for launch.
+Live SDK, CLI and MCP clients require an explicit local vault allowlist; unknown
+vaults are denied by default. Policy edits preserve expiry, newer unsupported
+templates are skipped individually, and `run` refuses inherited environment
+variable collisions. The authority release verifies predecessor credential
+receipts and fails closed; deployed archives remain byte-for-byte unchanged.
+Deployment must follow the reviewed authority cutover and release checklist.
 
 SDK 2.3.0 added an opt-in `verifyLitEndpoint()` that reads `/attestation/v2`:
 the OS image is tied to the hardware measurement through the dstack KMS
@@ -115,7 +107,7 @@ Consequences, all handled by the release mechanism described in
   release still takes one signature per document (`PRE_BATCH_AUTHORITY_HASHES`).
 
 Release checks: run `npm test` and `npm run build`, publish through the normal
-maintainer release process, verify `npm view @lit-protocol/keychain@2.4.0 version`,
+maintainer release process, verify `npm view @lit-protocol/keychain@2.4.1 version`,
 then repeat the strict external TypeScript consumer and attestation-enabled Node
 smoke test from the registry artifact. Only then deploy the owner UI/API and create,
 rotate and read a secret against production. See the QA reports under `docs/` for
@@ -123,7 +115,7 @@ actual production coverage and remaining provider/auth/billing tests.
 
 ## Live agent discovery
 
-Use `new LiveKeychain(identity.privateKey)` or `keychain mcp identity.json`.
+Use `new LiveKeychain(identity.privateKey, { allowedVaultIds: [trustedVaultId] })` or `keychain mcp identity.json`.
 `KEYCHAIN_SERVICE_URL` / SDK `serviceUrl` selects a stable Keychain origin; the Lit
 origin is a separate local trust setting. `list`, `get` and `use` fetch current
 owner-approved grants on every call. Use returned `vaultId/secretId` IDs where names
@@ -166,7 +158,7 @@ released plaintext or cancelling authorized in-flight operations.
 - Free for 5 stored secrets, $10/month for 1,000; rotations use the same slot. Contact us for more.
 - Stripe Checkout and customer portal, period-end cancellation, retained encrypted backups.
 - Transactional mutation audit, paginated secrets/activity, scoped user execution keys.
-- Agent SDK, CLI and a local stdio MCP server (`npx @lit-protocol/keychain mcp`);
+- Agent SDK, CLI and a local stdio MCP server (`npx @lit-protocol/keychain@2.4.1 mcp`);
   agent keys are generated locally. `keychain run -- <command>` hands secrets to a
   child process as environment variables or short-lived mode-0600 files without
   printing them. No management bearer tokens, operator grant
@@ -185,7 +177,7 @@ Agents discover their current permissions and execution credentials from the ser
 
 ### Prepare recovery while you still have access
 
-1. Sign in at your existing Keychain origin. Open **Recovery & backups** and approve
+1. Sign in at your existing Keychain origin. Open **Security & sign-in** and approve
    an additional owner credential you control. Test it before retiring the first.
 2. Download an encrypted backup and store it privately off-device. Download a fresh
    copy after every credential change and secret rotation. Backups contain current
@@ -303,7 +295,7 @@ ID tokens are retained locally for that legacy path, never in the database.
 wallets work without it. ERC-1271/6492 contract wallets are not supported in this release.
 
 `VITE_LIT_API_URL` is the client trust anchor, compiled at build time. It defaults to
-`https://api.chipotle.litprotocol.com`. Do not obtain a replacement endpoint from an
+`https://api2.chipotle.litprotocol.com`. Do not obtain a replacement endpoint from an
 untrusted API response. Public identity discovery runs the fixed `actions/public-key.js` helper through
 Chipotle's existing `POST /core/v1/lit_action`. The secret action's `publicKey` operation
 then signs its encryption-key binding. No new REST endpoint is needed. Bootstrap
@@ -341,9 +333,7 @@ on the package) or, failing that, an `NPM_TOKEN` repository secret. Manual
 `before=` cooldown in `~/.npmrc` does not affect change detection; the published
 tarball is fetched directly and integrity-checked.
 
-Keychain is prelaunch with no users, so there is no upgrade or compatibility path
-to maintain. The database can be reset freely.
-Live validation uses temporary Chipotle groups/keys and removes them.
+Production data must be preserved. Schema changes require reviewed migrations, backups, and a tested rollback plan. Never reset the production database as an upgrade procedure.
 
 Deploy the private-key telemetry fix and billing-owner guards in `lit-api-server`
 and `lit-payments` before distributing user execution keys. No direct Phala access

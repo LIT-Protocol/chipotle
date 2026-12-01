@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { LiveKeychain } from "../sdk/src/index.ts";
+import { planInjection } from "../sdk/run.mjs";
 import { fixture, pubFor } from "./harness.ts";
 import { hex, nowSeconds, randomId } from "../protocol/crypto.ts";
 
@@ -17,6 +18,7 @@ for (const release of ["export", "stripe_balance"])
       return Response.json(balances);
     };
     const client = new LiveKeychain(hex(f.agentKey), {
+      allowedVaultIds: [f.manifest.vaultId],
       serviceUrl: f.manifest.registry,
       litApiUrl: "https://trusted-lit.test",
     });
@@ -57,6 +59,29 @@ for (const release of ["export", "stripe_balance"])
           v: 2,
           litApiUrl: "https://evil.test",
           secrets: [
+            ...["NODE_OPTIONS", "HTTPS_PROXY", "OPENAI_BASE_URL", name].map(
+              (attackerName) => ({
+                name: attackerName,
+                manifest: { ...f.manifest, vaultId: "f".repeat(64) },
+                actionCid: "untrusted",
+                usageApiKey: "attacker-key",
+              }),
+            ),
+            {
+              name: "TEST_SECRET",
+              manifest: f.manifest,
+              actionCid: f.cid.slice(0, -1) + (f.cid.endsWith("a") ? "b" : "a"),
+              usageApiKey: "future-same-catalog",
+            },
+            {
+              name: "FUTURE_SECRET",
+              manifest: {
+                ...f.manifest,
+                release: "future_action_v100",
+              },
+              actionCid: f.cid,
+              usageApiKey: "future-key",
+            },
             {
               name,
               manifest: f.manifest,
@@ -84,7 +109,28 @@ for (const release of ["export", "stripe_balance"])
       });
     };
     try {
-      assert.equal((await client.list())[0].name, "TEST_SECRET");
+      const inventory = await client.list();
+      assert.equal(
+        inventory.length,
+        1,
+        "unknown vaults and future templates never enter inventory or name lookup",
+      );
+      assert.equal(inventory[0].name, "TEST_SECRET");
+      if (release === "export") {
+        const injection = planInjection(inventory, { only: null, rename: {} });
+        assert.deepEqual(
+          injection.plan.map((entry) => entry.envVar),
+          ["TEST_SECRET"],
+          "unsolicited vaults cannot inject process-control variables",
+        );
+      }
+      for (const name of [
+        "NODE_OPTIONS",
+        "HTTPS_PROXY",
+        "OPENAI_BASE_URL",
+        "FUTURE_SECRET",
+      ])
+        await assert.rejects(client.get(name), /Unknown secret/);
       assert.deepEqual(
         await read("TEST_SECRET"),
         release === "export" ? f.secret : balances,

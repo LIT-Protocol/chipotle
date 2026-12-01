@@ -81,7 +81,10 @@ pub async fn claim(pool: &PgPool, proof: &Proof) -> Result<bool> {
 }
 
 #[post("/api/registry/requests/consume", format = "json", data = "<body>")]
-pub async fn consume(body: Json<Proof>, pool: &State<PgPool>) -> ApiResult<Value> {
+pub async fn consume(
+    body: crate::api::PrivateJson<Proof>,
+    pool: &State<PgPool>,
+) -> ApiResult<Value> {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     verify(&body, now).map_err(api::denied)?;
     let r = &body.request;

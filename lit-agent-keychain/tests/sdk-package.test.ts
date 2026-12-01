@@ -362,6 +362,7 @@ test("`keychain run` parses its arguments and refuses anything it cannot inject"
         { name: "my-token", envVar: "MY_TOKEN" },
       ],
       skipped: ["STRIPE"],
+      refused: [],
     },
   );
   // A --file secret stays out of the environment unless --env names it too,

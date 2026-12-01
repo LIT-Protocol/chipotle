@@ -1,3 +1,4 @@
+import { verifyPredecessor } from "./credential-predecessors.ts";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import {
   authoritySchema,
@@ -89,11 +90,12 @@ export async function run(
     );
     let owners = [authority.owner];
     let credentialExpiresAt: number | null = null;
-    // Only an explicit null state permits bootstrap with the original owner.
-    // A foreign or malformed receipt must never restore a removed root.
+    // A non-null record must authenticate under this release or an explicitly
+    // pinned predecessor. Never turn an unverifiable owner set into root access.
     if (state.policy !== null) {
       const signed = signedSchema(credentialsSchema).parse(state.policy);
-      verifyReceipt(signed, publicKey, vaultId);
+      if (!signedByThisRelease(signed))
+        await verifyPredecessor(signed, authority, vaultId);
       requireThat(signed.document.notBefore <= now);
       if (signed.document.expiresAt !== null)
         verifyWindow(
@@ -154,6 +156,19 @@ export async function run(
     return { ok: false, error: "authorization_denied" };
   } finally {
     privateKey?.fill(0);
+  }
+  function signedByThisRelease(policy: unknown) {
+    try {
+      const signed = signedSchema(credentialsSchema).parse(policy);
+      verifyReceipt(
+        signed,
+        publicKey!,
+        digest(authoritySchema.parse(rawAuthority)),
+      );
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 /** Per-kind invariants; identical whether the document arrived alone or in a batch. */

@@ -8,13 +8,14 @@ export function connectionSnippets(
   name: string,
   publicKey: string,
   serviceUrl: string,
+  vaultId?: string,
 ) {
   const pkg = `@lit-protocol/keychain@${version}`;
   const args = ["-y", pkg, "mcp", identityPath];
   return [
     {
       label: "Agent prompt",
-      text: `Use Lit Agent Keychain as the agent named ${JSON.stringify(name)} (public key ${publicKey}). Follow https://keychain.litprotocol.com/SKILL.md. Use your existing local identity file and verify its public key matches ${publicKey}; if it does not match, stop and locate the matching identity. Keep the identity file and private key local. Use Keychain service ${serviceUrl}. Run KEYCHAIN_SERVICE_URL=${shellQuote(serviceUrl)} npx -y ${pkg} list /path/to/your/existing/agent-identity.json to discover your current approved secrets. Do not create a replacement identity or request a config download.`,
+      text: `Use Lit Agent Keychain as the agent named ${JSON.stringify(name)} (public key ${publicKey}). Follow ${serviceUrl}/SKILL.md. Use your existing local identity file and verify its public key matches ${publicKey}; if it does not match, stop and locate the matching identity. Keep the identity file and private key local. Use Keychain service ${serviceUrl}. Before discovery, trust the owner-confirmed vault by running npx -y ${pkg} trust /path/to/your/existing/agent-identity.json ${vaultId || "<vault ID from the owner>"}. Never trust a vault ID that does not come from the owner. Run KEYCHAIN_SERVICE_URL=${shellQuote(serviceUrl)} npx -y ${pkg} list /path/to/your/existing/agent-identity.json to discover your current approved secrets. Do not create a replacement identity or request a config download.`,
     },
     {
       label: "Claude Code",
@@ -42,7 +43,7 @@ export function connectionSnippets(
     },
     {
       label: "SDK",
-      text: `// Install: npm install ${pkg}\nimport { readFile } from "node:fs/promises";\nimport { LiveKeychain } from "@lit-protocol/keychain";\n\nconst identity = JSON.parse(await readFile(${JSON.stringify(identityPath)}, "utf8"));\nif (identity.publicKey !== ${JSON.stringify(publicKey)}) {\n  throw new Error("Identity public key does not match the approved agent");\n}\nconst keychain = new LiveKeychain(identity.privateKey, {\n  serviceUrl: ${JSON.stringify(serviceUrl)},\n});\nconsole.log(await keychain.list());`,
+      text: `// Install: npm install ${pkg}\nimport { readFile } from "node:fs/promises";\nimport { LiveKeychain } from "@lit-protocol/keychain";\n\nconst identity = JSON.parse(await readFile(${JSON.stringify(identityPath)}, "utf8"));\nif (identity.publicKey !== ${JSON.stringify(publicKey)}) {\n  throw new Error("Identity public key does not match the approved agent");\n}\nconst keychain = new LiveKeychain(identity.privateKey, {\n  serviceUrl: ${JSON.stringify(serviceUrl)},\n  allowedVaultIds: ${JSON.stringify(vaultId ? [vaultId] : [])},\n});\nconsole.log(await keychain.list());`,
     },
   ];
 }
@@ -50,14 +51,21 @@ export function connectionSnippets(
 export function AgentConnection({
   name,
   publicKey,
+  vaultId,
 }: {
   name: string;
   publicKey: string;
+  vaultId?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState("");
   const id = useId();
-  const snippets = connectionSnippets(name, publicKey, window.location.origin);
+  const snippets = connectionSnippets(
+    name,
+    publicKey,
+    window.location.origin,
+    vaultId,
+  );
   return (
     <div className="agent-connection">
       <button
@@ -81,6 +89,16 @@ export function AgentConnection({
             connecting MCP, use <code>agent_public_key</code> to verify the key
             above, then <code>list_secrets</code> to see current approvals. A
             name alone does not connect a session.
+          </p>
+          <p>
+            Before connecting, run <code>keychain trust</code> on the agent’s
+            machine with this vault ID (it is recorded in{" "}
+            <code>allowedVaultIds</code> in the existing identity JSON):{" "}
+            <code className="wrap">
+              {vaultId || "Ask the owner for the vault ID."}
+            </code>
+            . Without local trust, the agent discovers no secrets. Do not
+            replace the private identity or accept unsolicited vault IDs.
           </p>
           {snippets.map(({ label, text }) => (
             <div key={label}>

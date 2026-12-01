@@ -101,7 +101,7 @@ fn recovery_hash(vault: &str, code: &str) -> Option<String> {
 fn invalid_code() -> ApiError {
     api::err(Status::Forbidden, "invalid_or_used_two_factor_code")
 }
-async fn attempts(pool: &PgPool, vault: &str) -> Result<(), ApiError> {
+pub(crate) async fn attempts(pool: &PgPool, vault: &str) -> Result<(), ApiError> {
     // Persisted outside the verification transaction, including failed attempts.
     // All sessions and pending logins for a vault share this limit.
     billing::reserve(pool, &format!("totp:{vault}"), 300, 10).await
@@ -184,7 +184,7 @@ async fn new_recovery_codes(tx: &mut Tx<'_>, vault: &str) -> Result<Vec<String>,
 }
 /// Caller holds the vault lock. Replays and concurrent recovery attempts cannot
 /// issue multiple sessions, and a failed transaction never consumes the code.
-async fn verify_code(
+pub(crate) async fn verify_code(
     tx: &mut Tx<'_>,
     cfg: &Config,
     vault: &str,
@@ -242,6 +242,8 @@ pub enum Operation {
     Setup,
     Disable,
     Regenerate,
+    /// Irreversible deletion of the vault and everything stored for it.
+    DeleteAccount,
 }
 impl Operation {
     fn purpose(&self) -> &'static str {
@@ -249,6 +251,7 @@ impl Operation {
             Self::Setup => "totp:setup",
             Self::Disable => "totp:disable",
             Self::Regenerate => "totp:regenerate",
+            Self::DeleteAccount => "account:delete",
         }
     }
 }
@@ -290,22 +293,24 @@ pub async fn challenge(
         json!({"v":2,"domain":"lit-keychain/v2","kind":"login","vaultId":session.vault_id,"challenge":nonce,"expiresAt":expires.unix_timestamp(),"authorityCid":cid}),
     ))
 }
-async fn verify_approval(
+pub(crate) async fn verify_approval(
     pool: &PgPool,
     lit: &Chipotle,
     session: &Session,
     signed: &Signed,
-) -> Result<String, ApiError> {
-    let (_, key) = authority::verify_any(pool, lit, &session.vault_id, signed).await?;
+) -> Result<Vec<String>, ApiError> {
+    let (cid, key) = authority::verify_any(pool, lit, &session.vault_id, signed).await?;
+    let descriptor = authority::vault_authority(pool, &session.vault_id).await?;
+    let keys = authority::credential_keys(lit, &descriptor, &cid, &key).await?;
     if field(&signed.document, "kind").map_err(api::invalid)? != "login"
         || number(&signed.document, "expiresAt").map_err(api::invalid)?
             <= time::OffsetDateTime::now_utc().unix_timestamp()
     {
         return Err(api::err(Status::Forbidden, "approval_expired"));
     }
-    Ok(key)
+    Ok(keys)
 }
-async fn consume_approval(
+pub(crate) async fn consume_approval(
     tx: &mut Tx<'_>,
     session: &Session,
     signed: &Signed,
@@ -331,7 +336,7 @@ pub async fn setup(
     let key = verify_approval(pool, lit, &session, &body).await?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
     lock_session(&mut tx, &session).await?;
-    authority::require_current_credentials(&mut tx, &session.vault_id, &key).await?;
+    crate::registry::check_current_credentials(&mut tx, &session.vault_id, &key).await?;
     consume_approval(&mut tx, &session, &body, Operation::Setup).await?;
     if enabled(&mut tx, &session.vault_id).await? {
         return Err(api::err(Status::Conflict, "two_factor_already_enabled"));
@@ -419,7 +424,7 @@ async fn change(
     let mut tx = pool.begin().await.map_err(api::internal)?;
     lock_session(&mut tx, &session).await?;
     let removing = matches!(operation, Operation::Disable);
-    authority::require_current_credentials(&mut tx, &session.vault_id, &key).await?;
+    crate::registry::check_current_credentials(&mut tx, &session.vault_id, &key).await?;
     consume_approval(&mut tx, &session, &body.authorization, operation).await?;
     verify_code(&mut tx, cfg, &session.vault_id, &body.code).await?;
     let result = if removing {
@@ -502,7 +507,6 @@ pub async fn login(
     cfg: &State<Config>,
     cookies: &CookieJar<'_>,
 ) -> ApiResult<Value> {
-    billing::reserve(pool, &format!("totp-ip:{}", peer.0), 300, 50).await?;
     if !crate::models::valid_hex(&body.token, 32) {
         return Err(invalid_code());
     }
@@ -515,6 +519,13 @@ pub async fn login(
     .await
     .map_err(api::internal)?
     .ok_or_else(|| api::err(Status::Gone, "two_factor_login_expired"))?;
+    billing::reserve(
+        pool,
+        &format!("totp-ip:{}", peer.0),
+        300,
+        cfg.peer_limit(50),
+    )
+    .await?;
     attempts(pool, &vault).await?;
     let mut tx = pool.begin().await.map_err(api::internal)?;
     registry::lock_vault(&mut tx, &vault).await?;

@@ -2,6 +2,8 @@
 """Exercise fail-closed behavior without network access."""
 from pathlib import Path
 import runpy
+import hashlib
+import re
 import shutil
 import tempfile
 import unittest
@@ -20,6 +22,7 @@ class AdvisoryGuardTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         for directory, files in {
             'vendor/hickory-proto': ['Cargo.toml', 'ADVISORIES.toml'],
+            'vendor/hickory-proto/src': ['lib.rs'],
             'lit-actions': ['Cargo.toml', 'Cargo.lock'],
             'lit-api-server': ['Cargo.toml', 'Cargo.lock'],
         }.items():
@@ -29,11 +32,85 @@ class AdvisoryGuardTests(unittest.TestCase):
         self.db = self.root / 'database'
         self.advisories = self.db / 'crates/hickory-proto'
         self.advisories.mkdir(parents=True)
+        self.resolver_advisory = self.db / 'crates/hickory-resolver/RUSTSEC-2026-0514.md'
+        self.resolver_advisory.parent.mkdir(parents=True)
+        self.resolver_advisory.touch()
+        ledger = self.root / 'vendor/hickory-proto/ADVISORIES.toml'
+        # Synthetic advisory bodies keep these tests offline; the live checker
+        # separately verifies the real reviewed RustSec file digests.
+        ledger.write_text(re.sub(r'advisory_sha256 = "[0-9a-f]{64}"',
+                                 f'advisory_sha256 = "{hashlib.sha256(b"").hexdigest()}"',
+                                 ledger.read_text()))
         for entry in MODULE['read'](self.root / 'vendor/hickory-proto/ADVISORIES.toml')['advisories']:
             (self.advisories / (entry['id'] + '.md')).touch()
 
     def check(self):
         CHECK(self.root, self.db)
+
+    def test_resolver_advisory_changed_or_missing(self):
+        self.resolver_advisory.write_text('new applicability')
+        with self.assertRaisesRegex(ValueError, 'resolver advisory changed or missing'):
+            self.check()
+        self.resolver_advisory.unlink()
+        with self.assertRaisesRegex(ValueError, 'resolver advisory changed or missing'):
+            self.check()
+
+    def test_resolver_disabled_in_all_workspaces_including_new(self):
+        extra = self.root / 'new-workspace'
+        extra.mkdir()
+        (extra / 'Cargo.toml').touch()
+        shutil.copyfile(self.root / 'lit-api-server/Cargo.lock', extra / 'Cargo.lock')
+        with patch.object(MODULE['subprocess'], 'run', return_value=SimpleNamespace(stdout='system-config,tokio\n')) as run:
+            MODULE['check_resolver_dnssec_disabled'](self.root)
+        self.assertEqual(run.call_count, 3)
+        for call in run.call_args_list:
+            self.assertIn('--all-features', call.args[0])
+            self.assertIn('--locked', call.args[0])
+            self.assertIn('all', call.args[0])
+        for feature in ['__dnssec', 'dnssec-ring', 'dnssec-aws-lc-rs']:
+            results = [SimpleNamespace(stdout='tokio\n')] * 2 + [SimpleNamespace(stdout=f'tokio,{feature}\n')]
+            with patch.object(MODULE['subprocess'], 'run', side_effect=results):
+                with self.assertRaisesRegex(ValueError, 'resolver DNSSEC enabled'):
+                    MODULE['check_resolver_dnssec_disabled'](self.root)
+
+    def test_resolver_version_change(self):
+        path = self.root / 'lit-actions/Cargo.lock'
+        path.write_text(path.read_text().replace('name = "hickory-resolver"\nversion = "0.25.2"', 'name = "hickory-resolver"\nversion = "0.26.0"'))
+        with self.assertRaisesRegex(ValueError, 'resolver version changed'):
+            MODULE['check_resolver_dnssec_disabled'](self.root)
+
+    def test_resolver_missing_or_ambiguous_features(self):
+        for output in ['', 'tokio\nsystem-config\n']:
+            with patch.object(MODULE['subprocess'], 'run', return_value=SimpleNamespace(stdout=output)):
+                with self.assertRaisesRegex(ValueError, 'expected one resolved resolver'):
+                    MODULE['check_resolver_dnssec_disabled'](self.root)
+
+    def test_resolver_resolution_failure(self):
+        with patch.object(MODULE['subprocess'], 'run', side_effect=MODULE['subprocess'].CalledProcessError(1, 'cargo')):
+            with self.assertRaises(MODULE['subprocess'].CalledProcessError):
+                MODULE['check_resolver_dnssec_disabled'](self.root)
+
+    def test_reviewed_advisory_body_changes(self):
+        (self.advisories / 'RUSTSEC-2026-0511.md').write_text('applicability changed')
+        with self.assertRaisesRegex(ValueError, 'Reviewed advisory changed'):
+            self.check()
+
+    def test_reviewed_advisory_missing(self):
+        (self.advisories / 'RUSTSEC-2026-0504.md').unlink()
+        with self.assertRaisesRegex(ValueError, 'Missing reviewed advisory'):
+            self.check()
+
+    def test_dnssec_module_gate_removed(self):
+        source = self.root / 'vendor/hickory-proto/src/lib.rs'
+        source.write_text(source.read_text().replace('#[cfg(any(feature = "dnssec-aws-lc-rs", feature = "dnssec-ring"))]', ''))
+        with self.assertRaisesRegex(ValueError, 'source module gate changed'):
+            MODULE['check_dnssec_disabled'](self.root)
+
+    def test_dnssec_duplicate_ungated_module(self):
+        source = self.root / 'vendor/hickory-proto/src/lib.rs'
+        source.write_text(source.read_text() + '\npub mod dnssec;\n')
+        with self.assertRaisesRegex(ValueError, 'source module gate changed'):
+            MODULE['check_dnssec_disabled'](self.root)
 
     def test_dnssec_disabled(self):
         with patch.object(MODULE['subprocess'], 'run', return_value=SimpleNamespace(stdout='std,tokio\n')) as run:

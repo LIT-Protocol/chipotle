@@ -20,11 +20,37 @@ pub fn invalid(_: impl std::fmt::Display) -> ApiError {
 pub fn denied(_: impl std::fmt::Display) -> ApiError {
     err(Status::Forbidden, "authorization_denied")
 }
-pub fn internal(e: impl std::fmt::Display) -> ApiError {
-    // Never include query parameters, proof material, action logs or upstream bodies.
-    let _ = e;
-    tracing::warn!("keychain storage operation failed");
-    err(Status::InternalServerError, "storage_unavailable")
+#[track_caller]
+pub fn internal(e: impl std::fmt::Display + 'static) -> ApiError {
+    // Classifications and source locations only: never format an error whose
+    // message could contain database values or upstream proof material.
+    let (class, code) = match (&e as &dyn std::any::Any).downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::PoolTimedOut) => ("pool_timeout", None),
+        Some(sqlx::Error::PoolClosed) => ("pool_closed", None),
+        Some(sqlx::Error::Io(_)) => ("database_io", None),
+        Some(sqlx::Error::RowNotFound) => ("row_not_found", None),
+        Some(sqlx::Error::Database(db)) => (
+            "database",
+            db.code()
+                .filter(|code| code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .map(|s| s.into_owned()),
+        ),
+        Some(_) => ("database_decode_or_protocol", None),
+        None => ("serialization_or_internal", None),
+    };
+    let location = std::panic::Location::caller();
+    tracing::warn!(
+        class,
+        sqlstate = code.as_deref(),
+        source = location.file(),
+        line = location.line(),
+        "keychain internal operation failed"
+    );
+    if class == "pool_timeout" || code.as_deref() == Some("55P03") {
+        err(Status::ServiceUnavailable, "storage_busy_retry")
+    } else {
+        err(Status::InternalServerError, "storage_unavailable")
+    }
 }
 
 /// Rocket's default JSON data error includes the raw request body in its Debug

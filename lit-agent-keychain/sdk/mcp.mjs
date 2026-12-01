@@ -5,7 +5,7 @@
 // endpoint would break the Keychain trust boundary (the operator must never see
 // plaintext or agent private keys). One-line install for MCP clients:
 //
-//   claude mcp add lit-keychain -- npx -y @lit-protocol/keychain mcp ./agent-identity.json ./API_KEY.keychain.json
+//   claude mcp add lit-keychain -- npx -y @lit-protocol/keychain@2.4.1 mcp ./agent-identity.json ./API_KEY.keychain.json
 //
 // Only JSON-RPC frames are written to stdout; diagnostics go to stderr.
 import { createInterface } from "node:readline";
@@ -147,6 +147,7 @@ export async function loadKeychain(
   assertAgentIdentity(identity);
   if (configFiles.length === 0)
     return new LiveKeychain(identity.privateKey, {
+      allowedVaultIds: identity.allowedVaultIds ?? [],
       serviceUrl,
       litApiUrl,
       attestation,
@@ -339,7 +340,9 @@ export async function serve(keychain, { input, output }) {
 
 /** The pinned policy for `litApiUrl`, with the RPC replaced when the operator supplies one. */
 function attestationPolicy(litApiUrl, env) {
-  const policy = ATTESTED_ORIGINS[new URL(litApiUrl).origin];
+  const origin = new URL(litApiUrl);
+  origin.hostname = origin.hostname.replace(/\.+$/, "");
+  const policy = ATTESTED_ORIGINS[origin.origin];
   const rpcUrl = env.KEYCHAIN_BASE_RPC_URL;
   if (!policy || !rpcUrl) return policy;
   return { ...policy, rpcUrl, fallbackRpcUrls: [] };
@@ -370,12 +373,26 @@ export async function main(argv, { readFile, stdin, stdout, stderr, env }) {
     });
     const report = await keychain.attest();
     stderr.write(
-      `Lit Agent Keychain MCP: attested ${report.origin} (${report.checks.join(", ")})\n`,
+      `Lit Agent Keychain MCP: attested ${report.origin} (${report.platform === "sev-snp" ? `sev-snp, TLS ${report.tlsBinding}` : report.checks.join(", ")})\n`,
     );
   }
-  stderr.write(
-    `Lit Agent Keychain MCP: ${(await keychain.list()).length} secret(s), agent ${keychain.publicKey}\n`,
-  );
+  if (skipAttestation)
+    stderr.write(
+      "Lit Agent Keychain MCP: WARNING: KEYCHAIN_SKIP_ATTESTATION=1, the Lit endpoint is NOT verified to be a genuine TEE (development only).\n",
+    );
+  else if (!keychain.lit.attestationPolicy)
+    stderr.write(
+      `Lit Agent Keychain MCP: WARNING: no attestation policy is pinned for ${keychain.lit.url}; it is NOT verified to be a genuine Lit TEE.\n`,
+    );
+  try {
+    stderr.write(
+      `Lit Agent Keychain MCP: ${(await keychain.list()).length} secret(s), agent ${keychain.publicKey}\n`,
+    );
+  } catch (error) {
+    // Keep serving so the agent sees the same instruction from every tool call.
+    if (error?.name !== "NoTrustedVaultsError") throw error;
+    stderr.write(`Lit Agent Keychain MCP: ${error.message}\n`);
+  }
   try {
     await serve(keychain, { input: stdin, output: stdout });
   } finally {

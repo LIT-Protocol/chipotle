@@ -42,23 +42,27 @@ status = "fixed"
 note = "Reviewed in dependency maintenance."
 
 [[advisories]]
-id = "RUSTSEC-2026-0505"
+id = "RUSTSEC-2026-0504"
 status = "not-affected"
+advisory_sha256 = "5e0b3944861835ac5d9d8e68fc93362020a65a5b61358e04d2bd7f9366234572"
 note = "Reviewed in dependency maintenance."
 
 [[advisories]]
-id = "RUSTSEC-2026-0504"
+id = "RUSTSEC-2026-0505"
 status = "not-affected"
+advisory_sha256 = "dc9a04577f73125d0a35c643150b758fe41d2451ef2328b15af372da9a2a2ddb"
 note = "Reviewed in dependency maintenance."
 
 [[advisories]]
 id = "RUSTSEC-2026-0511"
 status = "not-affected"
+advisory_sha256 = "180c573965d2a29ecc9decfdccb318c59e53f6881a6b13ceff1996f786a52da2"
 note = "Reviewed in dependency maintenance."
 
 [[advisories]]
 id = "RUSTSEC-2026-0512"
 status = "not-affected"
+advisory_sha256 = "d8238096fa72e34327b70b50c7d7d490a0f5fa16d5c2da6003a2e44987841ef5"
 note = "Reviewed in dependency maintenance."
 
 [[advisories]]
@@ -79,14 +83,24 @@ note = "Reviewed in dependency maintenance."
 [[advisories]]
 id = "RUSTSEC-2026-0549"
 status = "not-affected"
+advisory_sha256 = "f832aae760ec46a2205034dafa9aa0b940e80242097e29dc9a37303d1cb1396e"
 note = "Reviewed in dependency maintenance; covered by the enforced DNSSEC-disabled feature check."
 
 [[advisories]]
 id = "RUSTSEC-2026-0550"
 status = "not-affected"
+advisory_sha256 = "1fd21bfb606baa0eb1a3845e24b02a978739f64dbf6ce2987b2e608a87f1ea3d"
 note = "Reviewed in dependency maintenance; covered by the enforced DNSSEC-disabled feature check."
 
 [[advisories]]
 id = "RUSTSEC-2026-0551"
 status = "not-affected"
+advisory_sha256 = "b1b73ec8dc8f1e4689711405f981c4bd99a6b897a7e3fa60a5016c1da241d406"
+note = "Reviewed in dependency maintenance; covered by the enforced DNSSEC-disabled feature check."
+
+# Registry resolver exception is conditional on the all-workspace feature gate.
+[resolver]
+version = "0.25.2"
+id = "RUSTSEC-2026-0514"
+advisory_sha256 = "5d1590ec5fb91b6afb479e8f7023104130a1aca59503d1d3c28e5aa5edf51564"
 note = "Reviewed in dependency maintenance; covered by the enforced DNSSEC-disabled feature check."

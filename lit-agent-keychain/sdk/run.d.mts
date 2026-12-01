@@ -22,7 +22,12 @@ export interface RunOptions {
 export interface InjectionPlan {
   plan: { name: string; envVar?: string; file?: string }[];
   skipped: string[];
+  /** Secrets left out because their own name is a reserved variable. */
+  refused: { name: string; how: string }[];
 }
+
+/** Whether `run` refuses to set `name` unless it is mapped explicitly with --env. */
+export function reservedEnvName(name: string): boolean;
 
 export function parseRunArgs(args: string[]): RunOptions;
 

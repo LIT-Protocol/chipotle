@@ -14,6 +14,7 @@ const publishedDocs: [string, string][] = [
   ["/ADVERSARIAL_REVIEW.md", "ADVERSARIAL_REVIEW.md"],
   ["/SKILL.md", "SKILL.md"],
   ["/SECURITY.md", "SECURITY.md"],
+  ["/PRIVACY.md", "PRIVACY.md"],
   ["/sdk/README.md", "sdk/README.md"],
 ];
 function publishDocs(): Plugin {

@@ -252,6 +252,7 @@ export function AgentOnboarding({
             <AgentConnection
               name={label}
               publicKey={key.trim().toLowerCase()}
+              vaultId={approved[0]?.manifest.document.manifest.vaultId}
             />
           </div>
         )}

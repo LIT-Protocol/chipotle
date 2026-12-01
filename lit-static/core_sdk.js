@@ -1149,6 +1149,20 @@ export class LitNodeSimpleApiClient {
     return await contract.accountExistsAndIsMutable.staticCall(apiKeyHashHex, { from });
   }
 
+  /** Was this wallet made admin of an existing account by transfer or conversion? */
+  async _usesChainSecuredAdminAlias(walletAddress) {
+    const contract = await this._getViewContract();
+    const ethers = await loadEthers();
+    const walletHash = ethers.solidityPackedKeccak256(['address'], [walletAddress]);
+    // AccountConfig has no public alias resolver. In its fixed diamond storage
+    // layout allApiKeyHashesToMaster is the third field of AccountConfigStorage.
+    const mappingSlot = BigInt(ethers.id('com.litprotocol.accountconfig.storage')) + 2n;
+    const slot = ethers.solidityPackedKeccak256(['bytes32', 'uint256'], [walletHash, mappingSlot]);
+    const master = BigInt(await contract.runner.getStorage(this.contractAddress, slot));
+    if (master === 0n) throw new Error('Account identity unavailable');
+    return master !== BigInt(walletHash);
+  }
+
   /**
    * Public wrapper around `_verifyAbiIntegrity` that uses a read-only provider
    * (no wallet required) and returns a non-throwing result. Safe to call

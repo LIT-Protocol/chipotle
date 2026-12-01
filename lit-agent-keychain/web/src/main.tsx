@@ -90,6 +90,28 @@ const config = projectId
       transports: { [mainnet.id]: http(), [base.id]: http() },
     });
 const queryClient = new QueryClient();
+// Service conditions a person can act on, in plain words instead of an error code.
+const FAILURES: Record<string, string> = {
+  remote_work_busy_retry:
+    "Keychain is busy right now. Nothing was changed. Try again in a moment.",
+  storage_busy_retry:
+    "Keychain is busy right now. Nothing was changed. Try again in a moment.",
+  budget_exhausted:
+    "Too many attempts in a short time. Wait a few minutes and try again.",
+  two_factor_code_required:
+    "Enter a current authenticator or recovery code to continue.",
+  account_deletion_pending:
+    "This vault was deleted and its cleanup is still finishing. Try again in a few minutes.",
+  account_deleted_restore_owner_backup:
+    "This vault was deleted after its sign-in methods were changed. Restore it from the backup file downloaded before deletion; it cannot be reopened from the original sign-in method alone.",
+};
+function describeFailure(e: unknown) {
+  if (!(e instanceof Error)) return "Operation failed";
+  for (const [code, message] of Object.entries(FAILURES))
+    if (e.message.includes(code)) return message;
+  return e.message;
+}
+
 function download(name: string, value: unknown) {
   const url = URL.createObjectURL(
     new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }),
@@ -234,6 +256,8 @@ function App() {
   const [lifetimeCap, setLifetimeCap] = useState<number | null>(null);
   const [recoveryOwners, setRecoveryOwners] = useState<Owner[]>([]);
   const [newWallet, setNewWallet] = useState("");
+  const [deleteConfirmation, setDeleteConfirmation] = useState("");
+  const [deleteCode, setDeleteCode] = useState("");
   // The signer behind the open vault. Swappable so an expired Google approval
   // session, or a wallet reconnected after a refresh, renews without sign-out.
   const signerRef = useRef<OwnerSigner>();
@@ -291,7 +315,7 @@ function App() {
       } else if (e instanceof GoogleSessionExpired) {
         setReauth(true);
         setError(e.message);
-      } else setError(e instanceof Error ? e.message : "Operation failed");
+      } else setError(describeFailure(e));
     } finally {
       setBusy("");
     }
@@ -420,6 +444,12 @@ function App() {
       setNotice("Signed in. Owner approvals stay on this device.");
     });
   const changeOwners = async (owners: Owner[], message: string) => {
+    if (
+      !owners.some((owner) => digest(owner) === digest(client!.authority.owner))
+    )
+      throw new Error(
+        "Root-owner removal is unavailable until the authority migration is complete.",
+      );
     const unique = new Set(owners.map((owner) => digest(owner)));
     if (unique.size !== owners.length)
       throw new Error("That sign-in method is already approved.");
@@ -612,6 +642,18 @@ function App() {
               <p className="muted">
                 Google, a wallet or a passkey. Each can own a vault; Google
                 needs neither a wallet nor a passkey.
+              </p>
+              <p className="muted">
+                By signing in, you agree to the{" "}
+                <a href="https://www.litprotocol.com/legal/terms-of-service">
+                  Lit Association Terms of Service
+                </a>
+                . Read the{" "}
+                <a href="https://www.litprotocol.com/legal/privacy-policy">
+                  Privacy Policy
+                </a>{" "}
+                and <a href="/PRIVACY.md">Keychain data notice</a>. Optional
+                analytics is off unless you enable it below.
               </p>
               <div className="signin-methods">
                 {settings?.googleClientId && (
@@ -1572,6 +1614,7 @@ function App() {
                           key={agent.key}
                           name={agent.label}
                           publicKey={agent.key}
+                          vaultId={client.vaultId}
                         />
                         <div className="button-row">
                           <button
@@ -1608,16 +1651,40 @@ function App() {
                               const key = agent.key;
                               const ids = agent.secrets.map((s) => s.secretId);
                               void work("Revoking agent…", async () => {
+                                // One secret failing must not leave the agent
+                                // on the rest: try every secret, then report.
+                                const failed: string[] = [];
+                                let sessionEnded: unknown;
                                 try {
                                   for (const id of ids) {
-                                    const bundle = await client.bundle(id);
-                                    await client.setPolicy(bundle, {
-                                      grants:
-                                        bundle.policy.document.grants.filter(
-                                          (g) => g.agentPublicKey !== key,
-                                        ),
-                                    });
+                                    try {
+                                      const bundle = await client.bundle(id);
+                                      await client.setPolicy(bundle, {
+                                        grants:
+                                          bundle.policy.document.grants.filter(
+                                            (g) => g.agentPublicKey !== key,
+                                          ),
+                                      });
+                                    } catch (e) {
+                                      if (
+                                        e instanceof HttpError &&
+                                        e.status === 401
+                                      ) {
+                                        sessionEnded = e;
+                                        break;
+                                      }
+                                      failed.push(
+                                        agent.secrets.find(
+                                          (s) => s.secretId === id,
+                                        )?.name ?? id,
+                                      );
+                                    }
                                   }
+                                  if (sessionEnded) throw sessionEnded;
+                                  if (failed.length)
+                                    throw new Error(
+                                      `${agent.label} still has access to ${failed.join(", ")}. The other ${ids.length - failed.length} secret(s) were revoked. Try again for the rest.`,
+                                    );
                                   setSelectedAgent("");
                                   setSelected(undefined);
                                 } finally {
@@ -1814,6 +1881,112 @@ function App() {
                   )}
                 </section>
                 <section className="detail-card wide">
+                  <h2>Sessions and execution key</h2>
+                  <p>
+                    Sign out every browser session and invalidate pending
+                    sign-ins. Agent permissions stay in effect.
+                  </p>
+                  <button
+                    disabled={!!busy}
+                    onClick={() =>
+                      void work("Signing out everywhere…", async () => {
+                        await client.api("/auth/logout-everywhere", {
+                          method: "POST",
+                        });
+                        signOutLocally();
+                        disconnect();
+                        setNotice("All browser sessions have been signed out.");
+                      })
+                    }
+                  >
+                    Sign out everywhere
+                  </button>
+                  <p>
+                    Rotate the sponsored execution key if it was exposed. This
+                    replaces billing access; revoke an agent separately to
+                    remove its secret permissions.
+                  </p>
+                  <button
+                    disabled={!!busy}
+                    onClick={() =>
+                      void work("Rotating execution key…", async () => {
+                        const { usageApiKey } = await client.api(
+                          "/api/execution-key/rotate",
+                          { method: "POST" },
+                        );
+                        client.lit.usageApiKey = usageApiKey;
+                        setNotice(
+                          "Execution key rotated. Live clients discover the replacement on their next request. Update any legacy static configurations.",
+                        );
+                      })
+                    }
+                  >
+                    Rotate execution key
+                  </button>
+                </section>
+                <section className="detail-card wide">
+                  <h2>Delete this vault</h2>
+                  <p>
+                    This permanently removes stored secrets, permissions,
+                    sign-in methods and activity. Your subscription will be
+                    canceled and execution access revoked. Remote cleanup
+                    retries during outages. Download a backup first if you need
+                    one. Values already received by agents and public blockchain
+                    history cannot be recalled.
+                  </p>
+                  <p>
+                    To confirm, type this vault ID:{" "}
+                    <code className="wrap">{client.vaultId}</code>
+                  </p>
+                  <label>
+                    Vault ID confirmation
+                    <input
+                      value={deleteConfirmation}
+                      onChange={(e) => setDeleteConfirmation(e.target.value)}
+                      autoComplete="off"
+                    />
+                  </label>
+                  <label>
+                    Two-factor code for deletion (only if two-factor sign-in is
+                    on)
+                    <input
+                      value={deleteCode}
+                      onChange={(e) => setDeleteCode(e.target.value)}
+                      autoComplete="one-time-code"
+                      inputMode="text"
+                    />
+                  </label>
+                  <p>
+                    You will be asked to approve the deletion with your sign-in
+                    method. If you changed this vault's sign-in methods, a
+                    backup downloaded now is the only way to open a vault with
+                    this ID again.
+                  </p>
+                  <button
+                    className="danger"
+                    disabled={!!busy || deleteConfirmation !== client.vaultId}
+                    onClick={() =>
+                      void work("Deleting vault…", async () => {
+                        const code = deleteCode.trim();
+                        if (!code && (await client.securityStatus()).enabled)
+                          throw new Error(
+                            "Enter a current authenticator or recovery code to delete this vault.",
+                          );
+                        await client.deleteVault(code || undefined);
+                        setDeleteCode("");
+                        setDeleteConfirmation("");
+                        signOutLocally();
+                        disconnect();
+                        setNotice(
+                          "Vault data deleted. Remote execution access and subscription cleanup is queued; reopening this vault is blocked until cleanup completes.",
+                        );
+                      })
+                    }
+                  >
+                    Permanently delete vault
+                  </button>
+                </section>
+                <section className="detail-card wide">
                   <h2>Back up this vault</h2>
                   <p>
                     One file with your vault data for recovery on a new device:
@@ -1870,7 +2043,20 @@ function App() {
                   {events.map((e) => (
                     <div className="activity-row" key={e.id}>
                       <strong>{e.event.replaceAll("_", " ")}</strong>
-                      <time>{new Date(e.createdAt).toLocaleString()}</time>
+                      <time dateTime={e.createdAt}>
+                        {new Date(e.createdAt).toLocaleString()}
+                      </time>
+                      <span>Event #{e.id}</span>
+                      {e.objectHash && (
+                        <details>
+                          <summary>Affected record</summary>
+                          <code className="wrap">{e.objectHash}</code>
+                          <p>
+                            This identifier refers to the committed object or
+                            signed revision; no secret value is included.
+                          </p>
+                        </details>
+                      )}
                     </div>
                   ))}
                   {events.length >= 100 && (

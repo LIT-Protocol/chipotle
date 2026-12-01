@@ -225,15 +225,17 @@ test("onboarding public instructions use discoverable labels, not removed contro
   }
 });
 
-test("website removes managed execution controls and exposes Add agent", async () => {
+test("website exposes owner execution-key rotation and keeps obsolete managed controls removed", async () => {
   const source = await readFile(
     new URL("../web/src/main.tsx", import.meta.url),
     "utf8",
   );
   assert.doesNotMatch(
     source,
-    /Execution and account access|Replace execution key|\/api\/execution-key\/rotate/,
+    /Execution and account access|Replace execution key/,
   );
+  assert.match(source, /Rotate execution key/);
+  assert.match(source, /client\.lit\.usageApiKey = usageApiKey/);
   assert.match(source, /Add agent/);
   assert.match(source, /<AgentOnboarding/);
 });

@@ -401,9 +401,8 @@ test("Stripe redirects, upstream errors and reflected strings never expose a cre
     });
   }
 });
-test("authority rejects foreign credentials instead of restoring the original owner", async () => {
-  // A vault whose owner set was approved under a different authority release:
-  // this release cannot verify that receipt and must deny authorization.
+test("authority rejects unknown credential receipt keys without reviving the root", async () => {
+  // An unknown credential signing key must fail closed even for the root.
   const f = await fixture();
   const otherOwner = {
     kind: "wallet" as const,
@@ -428,11 +427,11 @@ test("authority rejects foreign credentials instead of restoring the original ow
       receipt: makeReceipt(credentials, foreignKey, f.now),
     },
   );
-  // A removed root cannot authorize under a different release.
+  // An unverifiable non-null record never falls back to the root owner.
   const proof = await f.ownerProof(f.policy);
   const out = await f.h.run(f.authority, { document: f.policy, proof });
   assert.equal(out.ok, false);
-  // …but the unverifiable owner set grants nothing: a forged owner is denied.
+  // The unverifiable owner set grants nothing either: a forged owner is denied.
   const forged = structuredClone(proof);
   forged.owner = otherOwner;
   assert.equal(

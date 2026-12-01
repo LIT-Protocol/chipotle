@@ -10,8 +10,10 @@ import {
   hex,
   randomBytes,
 } from "../sdk/src/index.ts";
+import { actionCid } from "../protocol/actions.ts";
 import discoverySource from "../generated/discovery.ts";
 import { subscribe } from "./billing-fixture.ts";
+import { jsonFetch } from "../protocol/client-http.ts";
 import { fixtureSql } from "./storage-fixture.ts";
 const api = process.env.KEYCHAIN_TEST_API;
 const lit = process.env.KEYCHAIN_TEST_LIT || "http://127.0.0.1:55440";
@@ -36,6 +38,11 @@ function client() {
   c.api = async (path, init = {}) => {
     const headers = new Headers(init.headers);
     if (cookie) headers.set("Cookie", cookie);
+    // Exercise the production client's exact admission-marker retry for the
+    // concurrent checkout race. Raw fetch below remains necessary for this
+    // Node fixture's session-cookie capture; generic failures are not retried.
+    if (path === "/api/billing/checkout")
+      return jsonFetch(api + path, { ...init, headers });
     const response = await fetch(api + path, { ...init, headers });
     const set = response.headers.get("set-cookie");
     if (set) cookie = set.split(";")[0];
@@ -77,6 +84,27 @@ test(
     const freeBundle = await a.api(
       `/api/secrets/${(await a.listSecrets()).find((s: any) => s.name === "FREE_0")!.secretId}/bundle`,
     );
+    // Ten rejected-signature preparations must not permanently exhaust a Free vault.
+    const prepare = async () => {
+      const manifest = {
+        ...freeBundle.manifest.document.manifest,
+        vaultId: b.vaultId,
+        secretId: hex(randomBytes()),
+        authorityCid: await actionCid(b.authority),
+      };
+      return b.api(
+        "/api/actions/prepare",
+        post({ manifest, actionCid: await actionCid(manifest) }),
+      );
+    };
+    for (let i = 0; i < 10; i++) await prepare();
+    await assert.rejects(prepare(), /409/);
+    fixtureSql(
+      b.vaultId,
+      "UPDATE kc_execution_actions SET created_at=now()-interval '2 hours' WHERE vault_id=:'vault';",
+    );
+    await prepare();
+    assert.equal((await b.api("/api/billing")).secretCount, 0);
     assert.equal(
       (
         await execute(
@@ -267,6 +295,26 @@ test(
       assert.equal(response.status, 200);
       assert.equal((await response.json()).webhookStatus, 200);
     };
+    // Draft renewal preserves the original paid boundary, with a bounded grace.
+    fixtureSql(
+      a.vaultId,
+      "UPDATE kc_subscriptions SET paid_until=now()-interval '30 minutes' WHERE vault_id=:'vault';",
+    );
+    await update({
+      invoiceStatus: "draft",
+      billingReason: "subscription_cycle",
+    });
+    assert.equal((await a.api("/api/billing")).subscription.active, true);
+    fixtureSql(
+      a.vaultId,
+      "UPDATE kc_subscriptions SET paid_until=now()-interval '3 hours' WHERE vault_id=:'vault';",
+    );
+    await update({
+      invoiceStatus: "draft",
+      billingReason: "subscription_cycle",
+    });
+    assert.equal((await a.api("/api/billing")).subscription.active, false);
+    await update({ paid: true });
     await update({ cancel: true });
     assert.equal((await a.api("/api/billing")).subscription.active, true);
     const backup = await a.backup();

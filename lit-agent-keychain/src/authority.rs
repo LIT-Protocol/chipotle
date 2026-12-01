@@ -118,26 +118,73 @@ pub async fn ensure_granted(
     Ok(())
 }
 
-/// The caller holds the vault lock. Archived actions cannot verify other releases'
-/// credentials and may fall back to root ownership. Require the receipt's key to
-/// verify the selected credentials too, before accepting that authority.
-pub async fn require_current_credentials(
-    tx: &mut Transaction<'_, Postgres>,
-    vault: &str,
-    key: &str,
-) -> Result<(), ApiError> {
-    let policy: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT p.signed FROM kc_registry r JOIN kc_policies p ON p.hash=r.policy_hash WHERE r.scope=$1",
-    )
-    .bind(format!("credentials:{vault}"))
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(api::internal)?;
-    if let Some(policy) = policy {
-        let signed: crate::models::Signed =
-            serde_json::from_value(policy).map_err(api::internal)?;
-        crate::crypto::verify_signed(&signed, key, vault)
-            .map_err(|_| api::err(Status::Forbidden, "credentials_release_mismatch"))?;
+/// Whether a secret's pinned authority can authenticate a proposed credential signer.
+pub fn can_verify_credentials(
+    authority: &Authority,
+    reader_cid: &str,
+    signer_cid: &str,
+) -> Result<bool, ApiError> {
+    if reader_cid == signer_cid {
+        return Ok(true);
     }
-    Ok(())
+    let versions = actions::authority_versions(authority).map_err(api::internal)?;
+    let Some(reader) = versions.iter().find(|v| v.cid == reader_cid) else {
+        return Ok(false);
+    };
+    let Some(signer) = versions.iter().find(|v| v.cid == signer_cid) else {
+        return Ok(false);
+    };
+    let compatibility: std::collections::HashMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("../actions/authority-compatibility.json"))
+            .map_err(api::internal)?;
+    Ok(compatibility
+        .get(&reader.hash)
+        .is_some_and(|hashes| hashes.contains(&signer.hash)))
+}
+
+/// Exact release compatibility is reviewed with each immutable authority release.
+/// Legacy releases only authenticate their own credential receipts.
+pub async fn credential_keys(
+    lit: &Chipotle,
+    authority: &Authority,
+    cid: &str,
+    key: &str,
+) -> Result<Vec<String>, ApiError> {
+    let versions = actions::authority_versions(authority).map_err(api::internal)?;
+    let compatibility: std::collections::HashMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("../actions/authority-compatibility.json"))
+            .map_err(api::internal)?;
+    let signer = versions
+        .iter()
+        .find(|v| v.cid == cid)
+        .ok_or_else(|| api::denied("unknown authority"))?;
+    let mut keys = vec![key.to_owned()];
+    if let Some(predecessors) = compatibility.get(&signer.hash) {
+        for version in versions.iter().filter(|v| predecessors.contains(&v.hash)) {
+            keys.push(lit.public_key(&version.cid).await.map_err(unavailable)?);
+        }
+    }
+    Ok(keys)
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn credential_compatibility_pins_only_existing_predecessors() {
+        let compatibility: std::collections::HashMap<String, Vec<String>> =
+            serde_json::from_str(include_str!("../actions/authority-compatibility.json")).unwrap();
+        let pinned: Vec<String> =
+            serde_json::from_str(include_str!("../actions/authority-predecessors.json")).unwrap();
+        let versions = actions::versions("authority");
+        assert_eq!(compatibility.get(&versions[0].hash), Some(&pinned));
+        for (signer, predecessors) in compatibility {
+            assert!(versions.iter().any(|v| v.hash == signer));
+            assert!(!predecessors.contains(&signer));
+            for hash in predecessors {
+                assert!(versions.iter().any(|v| v.hash == hash));
+            }
+        }
+    }
 }

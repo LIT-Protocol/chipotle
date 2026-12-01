@@ -3,6 +3,12 @@ use anyhow::{bail, Context, Result};
 #[derive(Clone)]
 pub struct Config {
     pub database_url: String,
+    /// Trusted ingress peers (exact addresses or CIDR blocks); never inferred
+    /// from request headers.
+    /// Scales every per-peer rate limit. While no trusted proxy is configured,
+    /// "the peer" is the ingress proxy and every client behind it shares one
+    /// bucket, so the operator sizes those buckets for the whole service here.
+    pub peer_limit_multiplier: i64,
     pub public_base_url: String,
     pub lit_api_url: String,
     pub lit_execution_key: String,
@@ -27,7 +33,7 @@ impl Config {
         let public_base_url = required("PUBLIC_BASE_URL")?;
         validate_origin(&public_base_url)?;
         let lit_api_url = optional("LIT_API_URL")
-            .unwrap_or_else(|| "https://api.chipotle.litprotocol.com".into());
+            .unwrap_or_else(|| "https://api2.chipotle.litprotocol.com".into());
         validate_origin(&lit_api_url)?;
         let secure_cookies = public_base_url.starts_with("https://");
         let encryption_key = hex::decode(required("USAGE_KEY_ENCRYPTION_KEY")?)?;
@@ -44,6 +50,7 @@ impl Config {
         }
         Ok(Self {
             database_url: required("DATABASE_URL")?,
+            peer_limit_multiplier: positive("PEER_LIMIT_MULTIPLIER", 1)?,
             public_base_url,
             lit_api_url,
             lit_execution_key: required("LIT_EXECUTION_KEY")?,
@@ -64,6 +71,12 @@ impl Config {
             secure_cookies,
             web_dir: optional("WEB_DIR").unwrap_or_else(|| "web/dist".into()),
         })
+    }
+}
+impl Config {
+    /// A per-peer limit scaled by `PEER_LIMIT_MULTIPLIER`.
+    pub fn peer_limit(&self, base: i64) -> i64 {
+        base.saturating_mul(self.peer_limit_multiplier)
     }
 }
 fn required(key: &str) -> Result<String> {

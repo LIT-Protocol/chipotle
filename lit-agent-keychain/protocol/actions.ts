@@ -68,6 +68,12 @@ export type Template = { hash: string; code: string };
  * against that hash. Only hashes in the bundled index are ever accepted, so the
  * registry cannot introduce a template this client was not built to trust.
  */
+export class UnsupportedTemplateError extends Error {
+  constructor() {
+    super("Pinned action CID does not match any known release");
+    this.name = "UnsupportedTemplateError";
+  }
+}
 export class TemplateStore {
   private readonly cache = new Map<string, string>();
   constructor(readonly timeoutMs = 15000) {
@@ -127,7 +133,7 @@ export class TemplateStore {
       }
       if ((await actionCid(manifest, template.code)) === cid) return template;
     }
-    throw new Error("Pinned action CID does not match any known release");
+    throw new UnsupportedTemplateError();
   }
 }
 export const templateStore = new TemplateStore();

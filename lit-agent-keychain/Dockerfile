@@ -6,7 +6,7 @@ WORKDIR /build/lit-agent-keychain
 COPY lit-agent-keychain/package*.json ./
 RUN npm ci
 COPY lit-agent-keychain/ ./
-ARG VITE_LIT_API_URL=https://api.chipotle.litprotocol.com
+ARG VITE_LIT_API_URL=https://api2.chipotle.litprotocol.com
 ARG VITE_WALLETCONNECT_PROJECT_ID
 ENV VITE_LIT_API_URL=$VITE_LIT_API_URL
 ENV VITE_WALLETCONNECT_PROJECT_ID=$VITE_WALLETCONNECT_PROJECT_ID
@@ -16,6 +16,7 @@ FROM rust:1.91-bookworm AS server
 WORKDIR /build/lit-agent-keychain
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY vendor/ipfs-hasher /build/vendor/ipfs-hasher
+COPY vendor/ref-swap /build/vendor/ref-swap
 COPY lit-agent-keychain/ ./
 COPY --from=client /build/lit-agent-keychain/generated ./generated
 RUN cargo build --locked --release --bins
