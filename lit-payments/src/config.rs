@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use lit_billing_core::on_chain::OnChainBillingResolver;
 
 use crate::dashboard_auth::DashboardAuthConfig;
+use crate::pq_store::PqStoreConfig;
 use crate::{chain, mail, rate};
 
 #[derive(Clone, Debug)]
@@ -130,6 +131,10 @@ pub struct Config {
     /// set. See `src/dashboard_auth/` and
     /// `plans/dashboard-auth-on-lit-payments.md`.
     pub dashboard_auth: Option<DashboardAuthConfig>,
+    /// Post-quantum key-envelope store (`/pq/v1/*`). `None` (feature off,
+    /// requests fail closed with 503) unless `PQ_STORE_ENCRYPTION_KEY` is set.
+    /// See `src/pq_store/`.
+    pub pq_store: Option<PqStoreConfig>,
 }
 
 /// Configuration for the API-payer gas funder (see `src/gas_funder/`).
@@ -255,6 +260,7 @@ impl Config {
             cors_allowed_origins,
             gas_funder: parse_gas_funder_config()?,
             dashboard_auth,
+            pq_store: PqStoreConfig::from_env()?,
         })
     }
 }
