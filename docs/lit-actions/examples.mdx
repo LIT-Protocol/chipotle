@@ -843,3 +843,45 @@ async function signRound({ pkpId, encActionKeyshare, message, peerCommitments })
 <Info>
   The full runnable example — the stateless `mpcSigner` action, the user-side client + local share store, a `wasm/` wrapper that compiles `lit-frost` + `frost-dkg` to WebAssembly, and `setup` / `keygen` / `fund` / `sign` scripts covering the FROST DKG and both quorums (hot + Lit, and the no-Lit hot + cold recovery path) — lives at [`examples/mpc-signing-frost/`](https://github.com/LIT-Protocol/chipotle/tree/main/examples/mpc-signing-frost) in the repo. Verified end-to-end on Solana devnet (DKG + a hot + Lit transfer + a hot + cold recovery transfer); `npm run keygen -- --basic` does a simpler 2-of-2 (Lit + hot, no recovery).
 </Info>
+
+---
+
+## 19. Post-Quantum Hybrid Encryption (X-Wing: X25519 + ML-KEM-768)
+
+Protect encrypted data against **Harvest Now, Decrypt Later (HNDL)** today with zero modifications to Chipotle. The action imports NIST FIPS 203 hybrid encryption (**X-Wing** = `X25519 + ML-KEM-768`) from jsDelivr (`@noble/post-quantum@0.7.1/hybrid.js/+esm`), generates a **truly random 32-byte X-Wing seed** inside the TEE (never derived from Lit's EC key hierarchy), and wraps it in an authenticated AES-256-GCM envelope using either:
+
+- **Mode 1 (`pkp-only`, default):** wrapped under `HKDF-SHA256(pkpKey)` and POSTed directly from inside the TEE to Lit's private key-envelope store (`/pq/v1/*` on `lit-payments`, double-encrypted at rest under pure-symmetric `PQ_STORE_ENCRYPTION_KEY`, only fetchable by the allowlisted Lit Action CID over `X25519MLKEM768` TLS) — or your own private DB. Breaking Lit's EC root alone yields nothing without `wrappedSeed`.
+- **Mode 2 (`split`, optional hardened):** wrapped under `HKDF-SHA256(pkpKey || externalSecret)` with an independent 256-bit non-EC secret — safe even if `wrappedSeed` itself leaks publicly and every EC key is broken on Q-Day.
+
+Encryption runs **100% offline on the client**; decryption runs inside the TEE after enforcing your policy and re-encrypts the plaintext to the caller's ephemeral X-Wing public key. A built-in `rewrap` op migrates `wrappedSeed` across modes, PKPs, or Lit's future PQ KMS + Ethereum `SLH-DSA` / `leanSPHINCS` upgrade with **zero ciphertext re-encryption**.
+
+```javascript
+// Abridged. Full action (keygen, gated decrypt + ephemeral PQ response, rewrap)
+// and offline client helpers live in examples/post-quantum-encryption/.
+import { ml_kem768_x25519 } from "@noble/post-quantum@0.7.1/hybrid.js/+esm";
+
+async function main({ op, pkpId, wrappedSeed, ciphertext, externalSecret, responsePublicKey }) {
+  if (op === "keygen") {
+    // Independent TEE randomness — NEVER derived from getPrivateKey / getLitActionPrivateKey.
+    const seed = crypto.getRandomValues(new Uint8Array(ml_kem768_x25519.lengths.seed));
+    const { publicKey } = ml_kem768_x25519.keygen(seed);
+    const wrapped = await wrapSeedWithPkpAndOptionalSecret(pkpId, seed, externalSecret);
+    seed.fill(0);
+    return { ok: true, publicKey: bytesToBase64(publicKey), wrappedSeed: wrapped };
+  }
+
+  // op === "decrypt": enforce access policy BEFORE calling getPrivateKey, unwrap seed,
+  // decapsulate X-Wing ciphertext, decrypt AES-256-GCM, and re-seal to responsePublicKey.
+  const seed = await unwrapSeed(pkpId, wrappedSeed, externalSecret);
+  const { secretKey } = ml_kem768_x25519.keygen(seed);
+  const sharedSecret = ml_kem768_x25519.decapsulate(base64ToBytes(ciphertext.kemCt), secretKey);
+  const plaintextBytes = await aesGcmDecrypt(sharedSecret, ciphertext);
+  const encryptedResponse = await pqEncryptToEphemeral(responsePublicKey, plaintextBytes);
+  seed.fill(0); secretKey.fill(0); sharedSecret.fill(0); plaintextBytes.fill(0);
+  return { ok: true, encryptedResponse };
+}
+```
+
+<Info>
+  See the full [Post-Quantum Encryption guide](/lit-actions/post-quantum-encryption) for the threat model, root-of-trust comparison, and Ethereum `SLH-DSA` / `leanSPHINCS` roadmap. The full runnable example — `action/pqVault.js`, offline client helpers (`client/pqCrypto.js`), an offline test suite (`npm test`), and live Chipotle setup/keygen/encrypt/decrypt/rewrap scripts — lives at [`examples/post-quantum-encryption/`](https://github.com/LIT-Protocol/chipotle/tree/main/examples/post-quantum-encryption) in the repo.
+</Info>

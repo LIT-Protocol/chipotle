@@ -119,6 +119,7 @@ Public:
 - `GET /api/litkey/quote` — public LITKEY quote for the end-user payment page; includes `crediting_paused` and omits an effective credit rate while paused.
 - `GET /api/litkey/payment-config` — public Base mainnet payment config: chain id, LITKEY token address, and payment gateway address. Fails closed with `503` if chain verification is not configured.
 - `/auth/v1/*` — dashboard email/password storage service (signup verification, login, encrypted API-key envelopes, password/email changes). Gated on the dashboard `Origin` + `X-Chipotle-Auth` header, not operator sessions; off (503) unless `DASHBOARD_AUTH_SECRET` is set. See [Dashboard password login](#dashboard-password-login).
+- `/pq/v1/*` — post-quantum key-envelope store for Lit Actions (`POST /pq/v1/upload_grant`, `POST /pq/v1/keys`, `POST /pq/v1/keys/<id>/fetch`, `PUT /pq/v1/keys/<id>`, `POST /pq/v1/keys/<id>/delete`, `GET /pq/v1/keys`, `PATCH /pq/v1/keys/<id>/actions`, `DELETE /pq/v1/keys/<id>`). Stores TEE-wrapped PQ seeds encrypted a second time at rest under `PQ_STORE_ENCRYPTION_KEY`; off (503) unless `PQ_STORE_ENCRYPTION_KEY` is set. See [Post-quantum key-envelope store](#post-quantum-key-envelope-store).
 - `POST /api/litkey/payment-claim` — wallet-scoped transaction claim for the browser payment page. Accepts `{ "tx_hash": "0x…", "wallet": "0x…" }`, fetches the transaction receipt, verifies the configured gateway emitted the expected `Payment` event for that wallet, and applies credit idempotently from that receipt.
 
 Authenticated (operator session cookie required):
@@ -510,6 +511,20 @@ RESEND_API_BASE_URL=https://api.resend.com           # test harness override onl
 
 The dashboard origins are appended to the CORS allowlist automatically. Mail
 goes through the existing `RESEND_API_KEY`/`MAIL_FROM`.
+
+## Post-quantum key-envelope store
+
+`src/pq_store/` serves `/pq/v1/*` for post-quantum hybrid encryption Lit Actions (`examples/post-quantum-encryption/`): the Lit Action generates a random X-Wing / ML-KEM seed inside the Chipotle TEE, wraps it under the Vault PKP (plus an optional independent non-EC secret), and POSTs the tiny `wrappedSeed` blob directly from the TEE using a single-use HMAC upload grant. This service encrypts `wrappedSeed` a second time at rest under a pure-symmetric 256-bit key (`PQ_STORE_ENCRYPTION_KEY`, AES-256-GCM, `key_id` + `owner_wallet` as AAD) and only serves it back to an allowlisted Lit Action CID identity (proven via a fresh EIP-191 signature).
+
+Variables (the feature is off and answers 503 until `PQ_STORE_ENCRYPTION_KEY` is set):
+
+```sh
+PQ_STORE_ENCRYPTION_KEY=$(openssl rand -base64 32)  # >=32 bytes base64 or 64-char hex, distinct per environment
+# optional
+PQ_STORE_MAX_KEYS_PER_ACCOUNT=500
+PQ_STORE_MAX_BODY_BYTES=16384
+PQ_STORE_GRANT_TTL_SECONDS=300
+```
 
 ## Operator allowlist
 
