@@ -30,6 +30,18 @@ pub struct EnterpriseAccount {
     pub baseline_attempted_at: Option<OffsetDateTime>,
 }
 
+/// One recurring fixed monthly add-on charge attached to an enterprise account
+/// (`enterprise_recurring_charges`).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct EnterpriseRecurringCharge {
+    pub id: i64,
+    pub enterprise_account_id: i64,
+    pub description: String,
+    pub monthly_fee_cents: i64,
+    pub starts_on: Date,
+    pub ends_on: Option<Date>,
+}
+
 /// One generated (or manually recorded) invoice (`enterprise_invoices`). Also
 /// the per-period idempotency gate for the billing job.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -45,6 +57,7 @@ pub struct EnterpriseInvoice {
     pub overage_units: i64,
     pub committed_fee_cents: i64,
     pub overage_cents: i64,
+    pub recurring_charges_cents: i64,
     pub total_cents: i64,
     pub stripe_invoice_id: Option<String>,
     pub regrant_balance_txn_id: Option<String>,
@@ -53,4 +66,30 @@ pub struct EnterpriseInvoice {
     pub finalized_at: Option<OffsetDateTime>,
     pub status: String,
     pub created_at: OffsetDateTime,
+}
+
+/// One frozen extra line item snapshotted alongside an `enterprise_invoices`
+/// row (`enterprise_invoice_line_items`).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct EnterpriseInvoiceLineItem {
+    pub id: i64,
+    pub enterprise_invoice_id: i64,
+    pub recurring_charge_id: Option<i64>,
+    pub item_key: String,
+    pub description: String,
+    pub amount_cents: i64,
+    pub period_start: Date,
+    pub period_end: Date,
+}
+
+/// Pure planned extra line item prior to persistence in
+/// `enterprise_invoice_line_items`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedLineItem {
+    pub recurring_charge_id: Option<i64>,
+    pub item_key: String,
+    pub description: String,
+    pub amount_cents: i64,
+    pub period_start: Date,
+    pub period_end: Date,
 }

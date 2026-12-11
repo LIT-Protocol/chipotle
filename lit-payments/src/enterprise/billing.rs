@@ -5,10 +5,11 @@
 //!   1. Establish the credit buffer once (baseline grant to target).
 //!   2. Determine the current anchor period.
 //!   3. If no invoice exists for it yet, snapshot consumption from the payer's
-//!      live Stripe balance, create a DRAFT invoice on the invoice account,
-//!      regrant the payer buffer back to target, and then either finalize +
-//!      send the invoice automatically (`auto_send` accounts, with an FYI email
-//!      to `notify_email`) or email the breakdown for a human to review + send.
+//!      live Stripe balance along with any active recurring add-on charges,
+//!      create a DRAFT invoice on the invoice account, regrant the payer buffer
+//!      back to target, and then either finalize + send the invoice
+//!      automatically (`auto_send` accounts, with an FYI email to
+//!      `notify_email`) or email the breakdown for a human to review + send.
 //!      Anomalous cycles (0 consumed units, or a reading at/above the full
 //!      buffer target) are always held for review, even with `auto_send` on.
 //!
@@ -107,7 +108,7 @@ async fn run_account(
     // consumed = target + balance identity. Auto-topup is the only *automated*
     // credit source we can cheaply detect — refuse loudly if it's on. Manual
     // admin grants and LITKEY credits to the payer would also corrupt it; the
-    // balance-range anomaly check in step 4 is the backstop for those.
+    // balance-range anomaly check in step 5 is the backstop for those.
     if db::payer_auto_topup_enabled(pool, &account.payer_customer_id).await? {
         anyhow::bail!(
             "payer {} has auto-topup enabled; refusing to meter (would corrupt usage accounting)",
@@ -168,7 +169,23 @@ async fn run_account(
         };
     }
 
-    // 5. Fresh period: snapshot consumption from the live balance and freeze it.
+    // 5. Fresh period: snapshot consumption from the live balance and any
+    //    active recurring add-on charges, then freeze them atomically.
+    let recurring_charges = db::list_active_recurring_charges(pool, account.id)
+        .await
+        .context("list active recurring charges")?;
+    let planned_items = calc::plan_recurring_line_items(
+        &recurring_charges,
+        prev_anchor,
+        anchor,
+        next_anchor,
+        account.term_end,
+    );
+    let recurring_c = planned_items.iter().try_fold(0i64, |acc, item| {
+        acc.checked_add(item.amount_cents)
+            .context("recurring charges total overflow")
+    })?;
+
     let balance_cents = balance::fetch(stripe, &account.payer_customer_id)
         .await
         .context("fetch payer balance")?;
@@ -194,7 +211,11 @@ async fn run_account(
     let consumed = calc::consumed_units(account.target_credit_cents, balance_cents);
     let overage_u = calc::overage_units(consumed, account.included_units);
     let overage_c = calc::overage_cents(overage_u, account.overage_rate_hundredths_cent_per_unit);
-    let total = account.committed_fee_cents + overage_c;
+    let total = account
+        .committed_fee_cents
+        .checked_add(overage_c)
+        .and_then(|s| s.checked_add(recurring_c))
+        .context("invoice total overflow")?;
 
     let committed_period = format!("{anchor} → {next_anchor}");
 
@@ -210,7 +231,9 @@ async fn run_account(
         overage_u,
         account.committed_fee_cents,
         overage_c,
+        recurring_c,
         total,
+        &planned_items,
     )
     .await
     .context("insert pending invoice")?;
@@ -222,8 +245,9 @@ async fn run_account(
     resume_invoice(cfg, stripe, pool, mailer, account, row).await
 }
 
-/// Drive a pending/interrupted invoice row to `draft` + review email. Each step
-/// is guarded so a resumed run never duplicates a Stripe side effect.
+/// Drive a pending/interrupted invoice row to `draft` + review email (or
+/// `sent` + FYI email when `auto_send` is enabled). Each step is guarded so a
+/// resumed run never duplicates a Stripe side effect.
 async fn resume_invoice(
     cfg: &Config,
     stripe: &StripeClient,
@@ -232,6 +256,30 @@ async fn resume_invoice(
     account: &EnterpriseAccount,
     mut row: EnterpriseInvoice,
 ) -> Result<()> {
+    let line_items = db::list_invoice_line_items(pool, row.id)
+        .await
+        .context("list frozen invoice line items")?;
+    let items_sum = line_items.iter().try_fold(0i64, |acc, item| {
+        acc.checked_add(item.amount_cents)
+            .context("frozen invoice line items total overflow")
+    })?;
+    let expected_total = row
+        .committed_fee_cents
+        .checked_add(row.overage_cents)
+        .and_then(|s| s.checked_add(row.recurring_charges_cents));
+    if items_sum != row.recurring_charges_cents || expected_total != Some(row.total_cents) {
+        anyhow::bail!(
+            "invoice {} snapshot mismatch (committed={}, overage={}, recurring_col={}, \
+             line_items_sum={}, total={}); refusing to issue Stripe invoice",
+            row.id,
+            row.committed_fee_cents,
+            row.overage_cents,
+            row.recurring_charges_cents,
+            items_sum,
+            row.total_cents
+        );
+    }
+
     // a. Draft invoice + line items on the INVOICE account.
     let invoice_id = match row.stripe_invoice_id.clone() {
         Some(id) => id,
@@ -254,10 +302,17 @@ async fn resume_invoice(
                     row.period_key
                 );
             }
-            let desc = format!(
-                "Lit Protocol — committed {} + overage {} → {}",
-                row.committed_period, row.period_start, row.period_end
-            );
+            let desc = if line_items.is_empty() {
+                format!(
+                    "Lit Protocol — committed {} + overage {} → {}",
+                    row.committed_period, row.period_start, row.period_end
+                )
+            } else {
+                format!(
+                    "Lit Protocol — committed & recurring {} + overage {} → {}",
+                    row.committed_period, row.period_start, row.period_end
+                )
+            };
             let id = invoice::create_draft_invoice(
                 stripe,
                 &account.invoice_customer_id,
@@ -268,21 +323,45 @@ async fn resume_invoice(
             .await
             .context("create draft invoice")?;
 
-            invoice::add_invoice_item(
-                stripe,
-                &account.invoice_customer_id,
-                &id,
-                row.committed_fee_cents,
-                &format!("Committed monthly fee ({})", row.committed_period),
-                &format!("ent_ii_committed:{}:{}", account.id, row.period_key),
-            )
-            .await
-            .context("add committed fee line item")?;
+            if row.committed_fee_cents > 0 {
+                invoice::add_invoice_item(
+                    stripe,
+                    &account.invoice_customer_id,
+                    &id,
+                    row.committed_fee_cents,
+                    &format!("Committed monthly fee ({})", row.committed_period),
+                    &format!("ent_ii_committed:{}:{}", account.id, row.period_key),
+                )
+                .await
+                .context("add committed fee line item")?;
+            }
+
+            for item in &line_items {
+                if item.amount_cents <= 0 {
+                    continue;
+                }
+                invoice::add_invoice_item(
+                    stripe,
+                    &account.invoice_customer_id,
+                    &id,
+                    item.amount_cents,
+                    &item.description,
+                    &format!(
+                        "ent_ii_item:{}:{}:{}",
+                        account.id, row.period_key, item.item_key
+                    ),
+                )
+                .await
+                .with_context(|| format!("add recurring charge line item '{}'", item.item_key))?;
+            }
 
             if row.overage_cents > 0 {
+                let rate = calc::format_rate_hundredths_cent(
+                    account.overage_rate_hundredths_cent_per_unit,
+                );
                 let d = format!(
-                    "Compute overage — {} units over {} included @ $0.0025/unit ({} → {})",
-                    row.overage_units, row.included_units, row.period_start, row.period_end
+                    "Compute overage — {} units over {} included @ {}/unit ({} → {})",
+                    row.overage_units, row.included_units, rate, row.period_start, row.period_end
                 );
                 invoice::add_invoice_item(
                     stripe,
@@ -387,7 +466,7 @@ async fn resume_invoice(
             db::set_invoice_finalized(pool, row.id, now).await?;
             row.finalized_at = Some(now);
         }
-        email::send_sent_email(mailer, account, &row, &invoice_url)
+        email::send_sent_email(mailer, account, &row, &line_items, &invoice_url)
             .await
             .context("send sent-notification email")?;
         db::set_invoice_sent(pool, row.id, OffsetDateTime::now_utc()).await?;
@@ -397,13 +476,14 @@ async fn resume_invoice(
             period = %row.period_key,
             invoice = %invoice_id,
             total_cents = row.total_cents,
+            recurring_charges_cents = row.recurring_charges_cents,
             overage_units = row.overage_units,
             "enterprise invoice finalized and sent; notification email sent"
         );
         return Ok(());
     }
 
-    email::send_review_email(mailer, account, &row, &invoice_url)
+    email::send_review_email(mailer, account, &row, &line_items, &invoice_url)
         .await
         .context("send review email")?;
     db::set_invoice_drafted(pool, row.id, OffsetDateTime::now_utc()).await?;
@@ -413,6 +493,7 @@ async fn resume_invoice(
         period = %row.period_key,
         invoice = %invoice_id,
         total_cents = row.total_cents,
+        recurring_charges_cents = row.recurring_charges_cents,
         overage_units = row.overage_units,
         "enterprise invoice drafted; review email sent"
     );

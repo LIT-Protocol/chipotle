@@ -1,9 +1,10 @@
 //! Anchor-to-anchor billing period math (pure).
 //!
-//! Each enterprise cycle runs anchor→anchor (e.g. the 17th → the 16th). The
-//! invoice issued on a given anchor covers the committed fee for the *upcoming*
-//! cycle (advance) and the overage for the *just-closed* cycle (arrears). All
-//! functions are pure and unit-tested.
+//! Each enterprise cycle runs anchor→anchor (e.g. the 15th → the 14th). The
+//! invoice issued on a given anchor covers the committed fee (and any recurring
+//! add-ons) for the *upcoming* cycle (advance) and the overage (plus any
+//! first-cycle mid-period add-on proration) for the *just-closed* cycle
+//! (arrears). All functions are pure and unit-tested.
 
 use time::{Date, Month};
 
@@ -67,49 +68,49 @@ mod tests {
     #[test]
     fn current_anchor_on_or_after_anchor_is_this_month() {
         assert_eq!(
-            current_anchor(date!(2026 - 07 - 17), 17),
-            date!(2026 - 07 - 17)
+            current_anchor(date!(2026 - 07 - 15), 15),
+            date!(2026 - 07 - 15)
         );
         assert_eq!(
-            current_anchor(date!(2026 - 07 - 30), 17),
-            date!(2026 - 07 - 17)
+            current_anchor(date!(2026 - 07 - 30), 15),
+            date!(2026 - 07 - 15)
         );
     }
 
     #[test]
     fn current_anchor_before_anchor_is_prev_month() {
         assert_eq!(
-            current_anchor(date!(2026 - 07 - 16), 17),
-            date!(2026 - 06 - 17)
+            current_anchor(date!(2026 - 07 - 14), 15),
+            date!(2026 - 06 - 15)
         );
         assert_eq!(
-            current_anchor(date!(2026 - 07 - 01), 17),
-            date!(2026 - 06 - 17)
+            current_anchor(date!(2026 - 07 - 01), 15),
+            date!(2026 - 06 - 15)
         );
     }
 
     #[test]
     fn current_anchor_crosses_year_boundary() {
         assert_eq!(
-            current_anchor(date!(2026 - 01 - 05), 17),
-            date!(2025 - 12 - 17)
+            current_anchor(date!(2026 - 01 - 05), 15),
+            date!(2025 - 12 - 15)
         );
     }
 
     #[test]
     fn prev_and_next_anchor() {
-        let a = date!(2026 - 07 - 17);
-        assert_eq!(previous_anchor(a, 17), date!(2026 - 06 - 17));
-        assert_eq!(next_anchor(a, 17), date!(2026 - 08 - 17));
+        let a = date!(2026 - 07 - 15);
+        assert_eq!(previous_anchor(a, 15), date!(2026 - 06 - 15));
+        assert_eq!(next_anchor(a, 15), date!(2026 - 08 - 15));
         // January wraps to previous December.
         assert_eq!(
-            previous_anchor(date!(2026 - 01 - 17), 17),
-            date!(2025 - 12 - 17)
+            previous_anchor(date!(2026 - 01 - 15), 15),
+            date!(2025 - 12 - 15)
         );
         // December wraps to next January.
         assert_eq!(
-            next_anchor(date!(2026 - 12 - 17), 17),
-            date!(2027 - 01 - 17)
+            next_anchor(date!(2026 - 12 - 15), 15),
+            date!(2027 - 01 - 15)
         );
     }
 
@@ -124,7 +125,7 @@ mod tests {
 
     #[test]
     fn period_key_format() {
-        assert_eq!(period_key(date!(2026 - 07 - 17)), "2026-07");
-        assert_eq!(period_key(date!(2026 - 12 - 17)), "2026-12");
+        assert_eq!(period_key(date!(2026 - 07 - 15)), "2026-07");
+        assert_eq!(period_key(date!(2026 - 12 - 15)), "2026-12");
     }
 }
