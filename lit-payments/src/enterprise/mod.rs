@@ -1,8 +1,7 @@
-//! Enterprise committed-use billing: prepaid allotment + arrears overage,
-//! across a split payer/invoice Stripe-customer pair.
+//! Enterprise committed-use billing: prepaid allotment, recurring add-on fees,
+//! and arrears overage across a split payer/invoice Stripe-customer pair.
 //!
-//! See `plans/enterprise-committed-billing.md` for the full design. Entry point
-//! is [`billing::spawn`], wired in `main.rs`.
+//! Entry point is [`billing::spawn`], wired in `main.rs`.
 
 pub mod billing;
 pub mod calc;

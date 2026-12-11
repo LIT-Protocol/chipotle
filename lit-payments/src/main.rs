@@ -60,8 +60,7 @@ async fn rocket() -> _ {
     // CPL-375: complete any LITKEY credit whose Stripe balance_transaction
     // write was interrupted between the row INSERT and the credit landing.
     lit_payments::litkey_reconciler::spawn(cfg.clone(), stripe.clone(), pool.clone());
-    // Enterprise committed-use billing: monthly draft invoice + buffer regrant.
-    // See plans/enterprise-committed-billing.md.
+    // Enterprise committed-use billing: monthly invoice + buffer regrant.
     lit_payments::enterprise::spawn(cfg.clone(), stripe.clone(), pool.clone(), mailer.clone());
     // Keep the lit-api-server API payer pool topped up (no-op unless
     // GAS_FUNDER_PRIVATE_KEY is configured). Runs out of the TEE hot path.

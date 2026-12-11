@@ -36,8 +36,7 @@ described on the live site, so nothing needed reserving):
   user-visible request limit; candidate for `docs/lit-actions/limits.mdx` or
   `docs/management/api_direct.mdx`.
 - **Enterprise net-30 committed-use billing** (PR #541) — candidate for
-  `docs/management/pricing.mdx` if/when offered publicly (plan:
-  `plans/enterprise-committed-billing.md`).
+  `docs/management/pricing.mdx` if/when offered publicly.
 - **In-process TEE task supervision** (PR #529) — internal.
 - **Auto-fund API payer gas wallets + low-balance alerts** (PR #524) and
   **raw `get_api_payers` JSON funder allowlist** (PR #527) — operator-facing;
