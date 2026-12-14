@@ -10,7 +10,9 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -28,6 +30,14 @@ def workflow_runs(filename):
         for step in job.get("steps", [])
         if "run" in step
     )
+
+
+def workflow_step(filename, job_name, step_name):
+    workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
+    for step in workflow["jobs"][job_name].get("steps", []):
+        if step.get("name") == step_name:
+            return step
+    raise AssertionError(f"Missing step {step_name!r} in {filename}:{job_name}")
 
 
 def extract(pattern, text):
@@ -130,6 +140,272 @@ class PhalaDeploymentEnvTests(unittest.TestCase):
                     check=True, capture_output=True, text=True,
                 )
                 self.assertIs(json.loads(result.stdout).get("update_env_vars"), True)
+
+
+class PhalaFinalityWaitTests(unittest.TestCase):
+    OLD_HASH = "a" * 64
+    NEW_HASH = "b" * 64
+    APP_ADDR = "0x" + "1" * 40
+
+    def make_env_bin(self, root, phala_script):
+        for command in ("cat", "jq", "tr", "tee", "mktemp", "rm"):
+            target = shutil.which(command)
+            self.assertIsNotNone(target, f"{command} is required")
+            (root / command).symlink_to(target)
+        (root / "python3").symlink_to(sys.executable)
+        sleep_stub = root / "sleep"
+        sleep_stub.write_text("#!/bin/bash\nexit 0\n")
+        sleep_stub.chmod(0o755)
+        phala = root / "phala"
+        phala.write_text("#!/bin/bash\n" + phala_script)
+        phala.chmod(0o755)
+
+    def test_staging_uses_phala_1_3_1_and_waits_for_finality(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/deploy-staging-lane.yml").read_text())
+        runs = workflow_runs("deploy-staging-lane.yml")
+        self.assertNotIn("phala@1.2.8", runs)
+        self.assertIn("phala@1.3.1", runs)
+        for job_name, job in workflow["jobs"].items():
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("actions/setup-node@"):
+                    node_major = int(str(step.get("with", {}).get("node-version", "0")).split(".")[0])
+                    self.assertGreaterEqual(node_major, 22, f"{job_name} installs phala@1.3.1 and requires Node >= 22")
+        command_text = extract(r"(?m)^\s*(phala deploy\b[^\n]*)", runs.replace("\\\n", " "))
+        tokens = shlex.split(re.sub(r"\$\{\{.*?\}\}", "workflow-input", command_text))
+        self.assertIn("--wait", tokens)
+        self.assertIn("--json", tokens)
+
+        deploy_step = workflow_step("deploy-staging-lane.yml", "deploy", "Deploy to Phala Cloud")
+        self.assertEqual(deploy_step.get("id"), "deploy")
+
+        for filename, job, step_name, expected_expr in [
+            (
+                "deploy-staging-lane.yml",
+                "deploy",
+                "Wait for the compose hash approval to be finalized",
+                "${{ steps.deploy.outputs.compose_hash }}",
+            ),
+            (
+                "deploy-staging-lane.yml",
+                "deploy",
+                "Start updated CVM if stopped",
+                "${{ steps.deploy.outputs.compose_hash }}",
+            ),
+            (
+                "deploy-prod-2-execute-manual.yml",
+                "commit-deploy",
+                "Start updated CVM if stopped",
+                "${{ needs.download-context.outputs.compose_hash }}",
+            ),
+        ]:
+            with self.subTest(workflow=filename, step=step_name):
+                step = workflow_step(filename, job, step_name)
+                self.assertEqual(step.get("env", {}).get("EXPECTED_COMPOSE_HASH"), expected_expr)
+                self.assertNotIn("${{", step["run"])
+
+    def test_staging_deploy_step_parses_json_and_rejects_untracked_updates(self):
+        step = workflow_step("deploy-staging-lane.yml", "deploy", "Deploy to Phala Cloud")
+        cases = [
+            (
+                "completed_with_hash",
+                json.dumps({"success": True, "status": "completed", "compose_hash": "0x" + self.NEW_HASH.upper()}),
+                0,
+                f"compose_hash={self.NEW_HASH}\n",
+            ),
+            (
+                "completed_without_hash",
+                json.dumps({"success": True, "vm_uuid": "uuid-1"}),
+                0,
+                "compose_hash=\n",
+            ),
+            (
+                "untracked_in_progress",
+                json.dumps({"success": True, "status": "in_progress", "tracking": "untracked", "compose_hash": self.NEW_HASH}),
+                1,
+                "",
+            ),
+            (
+                "no_json",
+                "plain text output only",
+                1,
+                "",
+            ),
+        ]
+        for label, stdout_payload, expected_rc, expected_output in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.make_env_bin(root, 'printf "%s\\n" "$STUB_STDOUT"\n')
+                output = root / "github_output"
+                env = {
+                    "PATH": str(root),
+                    "GITHUB_OUTPUT": str(output),
+                    "STUB_STDOUT": stdout_payload,
+                    "TARGET_CVM": "staging-cvm",
+                    "PHALA_PRIVATE_KEY": "0xdeadbeef",
+                    "STRIPE_SECRET_KEY": "sk",
+                    "STRIPE_PUBLISHABLE_KEY": "pk",
+                    "GCP_SERVICE_ACCOUNT_JSON": "{}",
+                    "GCP_PROJECT_ID": "proj",
+                    "BASE_CHAIN_RPC": "https://rpc.example",
+                    "DOMAIN": "test2.example.com",
+                    "CERTBOT_AWS_ACCESS_KEY_ID": "ak",
+                    "CERTBOT_AWS_SECRET_ACCESS_KEY": "sk",
+                    "CERTBOT_AWS_ROLE_ARN": "arn",
+                    "CERTBOT_AWS_REGION": "us-east-1",
+                    "LIT_INTERNAL_SHARED_SECRET": "sec",
+                    "LIT_PAYER_SHARD": "",
+                    "LIT_PEER_BASE_URLS": "",
+                    "LIT_ORIGIN_SUNSET": "",
+                    "LIT_ORIGIN_SUCCESSOR_URL": "",
+                }
+                result = subprocess.run(
+                    ["/bin/bash", "-c", step["run"]],
+                    cwd=root, env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, expected_rc, result.stdout + result.stderr)
+                actual_output = output.read_text() if output.exists() else ""
+                self.assertEqual(actual_output, expected_output)
+
+    def test_staging_finality_step_waits_for_expected_hash_and_settled_state(self):
+        step = workflow_step("deploy-staging-lane.yml", "deploy", "Wait for the compose hash approval to be finalized")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Stub scripts/compose-hash-final.py to record the arguments it receives.
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            final_args = root / "final_args.json"
+            (scripts_dir / "compose-hash-final.py").write_text(
+                "import json, os, sys\n"
+                "open(os.environ['FINAL_ARGS'], 'w').write(json.dumps(sys.argv[1:]))\n"
+            )
+            responses = [
+                {"kms_info": {"dstack_app_address": self.APP_ADDR}, "compose_hash": self.OLD_HASH, "in_progress": True},
+                {"kms_info": {"dstack_app_address": self.APP_ADDR}, "compose_hash": self.OLD_HASH, "in_progress": False},
+                {"kms_info": {"dstack_app_address": self.APP_ADDR}, "compose_hash": self.NEW_HASH, "in_progress": False},
+            ]
+            (root / "responses.json").write_text(json.dumps(responses))
+            self.make_env_bin(
+                root,
+                'count=0; [ -f "$COUNT_FILE" ] && count=$(cat "$COUNT_FILE")\n'
+                'echo $((count + 1)) > "$COUNT_FILE"\n'
+                'python3 -c "import json,sys; d=json.load(open(sys.argv[1])); i=min(int(sys.argv[2]), len(d)-1); print(json.dumps(d[i]))" "$RESPONSES" "$count"\n',
+            )
+            env = {
+                "PATH": str(root),
+                "PHALA_APP_NAME": "staging-cvm",
+                "EXPECTED_COMPOSE_HASH": "0x" + self.NEW_HASH.upper(),
+                "RESPONSES": str(root / "responses.json"),
+                "COUNT_FILE": str(root / "count"),
+                "FINAL_ARGS": str(final_args),
+            }
+            result = subprocess.run(
+                ["/bin/bash", "-c", step["run"]],
+                cwd=root, env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(final_args.read_text()), [self.APP_ADDR, self.NEW_HASH])
+            self.assertEqual((root / "count").read_text().strip(), "3")
+
+        with self.subTest(case="never_settles"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            final_args = root / "final_args.json"
+            (scripts_dir / "compose-hash-final.py").write_text(
+                "import json, os, sys\n"
+                "open(os.environ['FINAL_ARGS'], 'w').write(json.dumps(sys.argv[1:]))\n"
+            )
+            (root / "response.json").write_text(
+                json.dumps({"kms_info": {"dstack_app_address": self.APP_ADDR}, "compose_hash": self.OLD_HASH, "in_progress": True})
+            )
+            self.make_env_bin(root, 'cat "$RESPONSE"\n')
+            env = {
+                "PATH": str(root),
+                "PHALA_APP_NAME": "staging-cvm",
+                "EXPECTED_COMPOSE_HASH": self.NEW_HASH,
+                "RESPONSE": str(root / "response.json"),
+                "FINAL_ARGS": str(final_args),
+            }
+            result = subprocess.run(
+                ["/bin/bash", "-c", step["run"]],
+                cwd=root, env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("::error::Timed out waiting for 'staging-cvm' compose update to settle", result.stdout)
+            self.assertFalse(final_args.exists(), "Must not check finality of stale compose_hash")
+
+    def test_start_cvm_waits_for_in_progress_false_and_expected_hash(self):
+        for filename, job in [
+            ("deploy-staging-lane.yml", "deploy"),
+            ("deploy-prod-2-execute-manual.yml", "commit-deploy"),
+        ]:
+            step = workflow_step(filename, job, "Start updated CVM if stopped")
+            # Case 1: settles on poll 3 (after in_progress=true and stale compose_hash while status=stopped).
+            with self.subTest(workflow=filename, case="settles_then_starts"), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                responses = [
+                    {"status": "stopped", "in_progress": True, "compose_hash": self.OLD_HASH},
+                    {"status": "stopped", "in_progress": False, "compose_hash": self.OLD_HASH},
+                    {"status": "stopped", "in_progress": False, "compose_hash": self.NEW_HASH},
+                ]
+                (root / "responses.json").write_text(json.dumps(responses))
+                started = root / "started"
+                self.make_env_bin(
+                    root,
+                    'if [ "$1" = cvms ] && [ "$2" = start ]; then\n'
+                    '  echo "$3" >> "$STARTED_LOG"\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'count=0; [ -f "$COUNT_FILE" ] && count=$(cat "$COUNT_FILE")\n'
+                    'echo $((count + 1)) > "$COUNT_FILE"\n'
+                    'python3 -c "import json,sys; d=json.load(open(sys.argv[1])); i=min(int(sys.argv[2]), len(d)-1); print(json.dumps(d[i]))" "$RESPONSES" "$count"\n',
+                )
+                env = {
+                    "PATH": str(root),
+                    "PHALA_APP_NAME": "cold-cvm",
+                    "EXPECTED_COMPOSE_HASH": "0x" + self.NEW_HASH.upper(),
+                    "RESPONSES": str(root / "responses.json"),
+                    "COUNT_FILE": str(root / "count"),
+                    "STARTED_LOG": str(started),
+                }
+                result = subprocess.run(
+                    ["/bin/bash", "-c", step["run"]],
+                    cwd=root, env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((root / "count").read_text().strip(), "3")
+                self.assertEqual(started.read_text().strip(), "cold-cvm")
+
+            # Case 2: stays stale/in_progress forever -> fails and never starts the CVM.
+            with self.subTest(workflow=filename, case="never_settles"), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                responses = [
+                    {"status": "stopped", "in_progress": True, "compose_hash": self.OLD_HASH},
+                ]
+                (root / "responses.json").write_text(json.dumps(responses))
+                started = root / "started"
+                self.make_env_bin(
+                    root,
+                    'if [ "$1" = cvms ] && [ "$2" = start ]; then\n'
+                    '  echo "$3" >> "$STARTED_LOG"\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'cat "$RESPONSES" | jq -c ".[0]"\n',
+                )
+                env = {
+                    "PATH": str(root),
+                    "PHALA_APP_NAME": "cold-cvm",
+                    "EXPECTED_COMPOSE_HASH": self.NEW_HASH,
+                    "RESPONSES": str(root / "responses.json"),
+                    "STARTED_LOG": str(started),
+                }
+                result = subprocess.run(
+                    ["/bin/bash", "-c", step["run"]],
+                    cwd=root, env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("::error::Timed out waiting for 'cold-cvm'", result.stdout)
+                self.assertFalse(started.exists(), "Must not start CVM while update is still in progress or stale")
 
 
 if __name__ == "__main__":
