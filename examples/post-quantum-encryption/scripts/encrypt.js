@@ -1,8 +1,9 @@
 // 100% OFFLINE client-side post-quantum encryption (X-Wing + AES-256-GCM).
 //
 // Zero network calls to Lit — plaintext never leaves this machine.
-// Output (`data/ciphertext.json`) is safe to store publicly on IPFS, on-chain,
-// Arweave, or a public database.
+// Verifies the full signed `keyBinding` (signer == ACTION_WALLET_ADDRESS,
+// pkpId == VAULT_PKP_ADDRESS, and publicKey/keyId match the signed payload)
+// and encrypts strictly to the verified `publicKey`.
 //
 // Usage:
 //   npm run encrypt -- "Launch codes: 42-quantum-safe"
@@ -22,13 +23,24 @@ async function main() {
   }
   const pubBundle = JSON.parse(fs.readFileSync(pubPath, "utf8"));
 
-  if (process.env.ACTION_WALLET_ADDRESS && pubBundle.keyBinding) {
-    verifyKeyBinding(pubBundle.keyBinding, process.env.ACTION_WALLET_ADDRESS);
-    console.log("✓ Verified cached public key binding before encrypting");
+  let targetPublicKey = pubBundle.publicKey;
+  let targetKeyId = pubBundle.keyId;
+
+  if (process.env.ACTION_WALLET_ADDRESS && process.env.VAULT_PKP_ADDRESS && pubBundle.keyBinding) {
+    const verified = verifyKeyBinding(pubBundle, {
+      expectedActionAddress: process.env.ACTION_WALLET_ADDRESS,
+      expectedPkpId: pubBundle.pkpId || process.env.VAULT_PKP_ADDRESS,
+    });
+    // Always encrypt to the verified fields from the signed payload (never unchecked JSON).
+    targetPublicKey = verified.publicKey;
+    targetKeyId = verified.keyId;
+    console.log(
+      `✓ Verified public keyBinding (action=${process.env.ACTION_WALLET_ADDRESS}, pkp=${verified.pkpId})`
+    );
   }
 
-  const ciphertext = await pqEncrypt(pubBundle.publicKey, message, {
-    keyId: pubBundle.keyId,
+  const ciphertext = await pqEncrypt(targetPublicKey, message, {
+    keyId: targetKeyId,
     context: { app: "lit-pq-example" },
   });
 

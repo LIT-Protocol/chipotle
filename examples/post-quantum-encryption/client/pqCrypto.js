@@ -6,11 +6,12 @@
 // byte-for-byte.
 
 import { ml_kem768_x25519 } from "@noble/post-quantum/hybrid.js";
-import { verifyMessage } from "ethers";
+import { getAddress, verifyMessage } from "ethers";
 
 export const PROTOCOL_VERSION = 1;
 export const KEM_ALG = "X-Wing";
 export const DATA_ALG = "X-Wing+AES-256-GCM";
+export const WRAP_SOURCE = "dstack-k256-pkp/v1";
 
 /**
  * Encrypt plaintext client-side to a vault's X-Wing public key.
@@ -99,6 +100,26 @@ export function generateExternalSecret() {
 }
 
 /**
+ * Generate a fresh 32-byte independent non-EC secret (hex) for root-independent
+ * `/pq/v1/keys/<id>/fetch` authentication. Only its SHA-256 hash is sent at keygen.
+ */
+export function generateFetchSecret() {
+  return "0x" + bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+/**
+ * Compute the 64-char lowercase hex SHA-256 of a 32-byte hex fetch secret.
+ */
+export async function hashFetchSecret(hexSecret) {
+  const bytes = parseHexBytes(hexSecret, 32, "fetchSecret");
+  try {
+    return await sha256Hex(bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+/**
  * Generate a random 32-byte hex challenge for fresh key-binding verification.
  */
 export function generateChallenge() {
@@ -106,13 +127,32 @@ export function generateChallenge() {
 }
 
 /**
- * Verify that a `keyBinding` returned by `keygen` or `rewrap` was genuinely signed
- * by the expected Lit Action identity address (obtained directly from Lit).
+ * Verify that a public bundle / `keyBinding` returned by `keygen` or `rewrap` was
+ * genuinely signed by BOTH the expected Lit Action CID identity AND the expected
+ * Vault PKP (preventing cross-tenant substitution from another account running the
+ * same public CID), and that every bundle field matches the signed payload.
+ *
+ * Returns the verified signed payload so callers encrypt strictly to
+ * `verified.publicKey` and `verified.keyId`.
  */
-export function verifyKeyBinding(keyBinding, expectedActionAddress, expectedChallenge = null) {
+export function verifyKeyBinding(bundleOrBinding, {
+  expectedActionAddress,
+  expectedPkpId,
+  expectedChallenge = null,
+} = {}) {
+  if (!expectedActionAddress) {
+    throw new Error("expectedActionAddress is required for verifyKeyBinding");
+  }
+  if (!expectedPkpId) {
+    throw new Error("expectedPkpId is required for verifyKeyBinding");
+  }
+
+  const isBundle = Boolean(bundleOrBinding && bundleOrBinding.keyBinding);
+  const keyBinding = isBundle ? bundleOrBinding.keyBinding : bundleOrBinding;
   if (!keyBinding || !keyBinding.payload || !keyBinding.signature) {
     throw new Error("Missing keyBinding fields");
   }
+
   const { payload, signature } = keyBinding;
   if (payload.domain !== "lit-pq/key-binding/v1" || payload.v !== PROTOCOL_VERSION) {
     throw new Error("Unexpected keyBinding domain or version");
@@ -120,25 +160,82 @@ export function verifyKeyBinding(keyBinding, expectedActionAddress, expectedChal
   if (expectedChallenge !== null && payload.challenge !== expectedChallenge) {
     throw new Error("keyBinding challenge mismatch (possible replay)");
   }
+
+  const normAction = normalizeAddress(expectedActionAddress, "expectedActionAddress");
+  const normPkp = normalizeAddress(expectedPkpId, "expectedPkpId");
+
   const recovered = verifyMessage(canonical(payload), signature);
-  if (recovered.toLowerCase() !== expectedActionAddress.toLowerCase()) {
-    throw new Error(
-      `keyBinding signer mismatch: expected ${expectedActionAddress}, got ${recovered}`
-    );
+  if (recovered.toLowerCase() !== normAction) {
+    throw new Error(`keyBinding signer mismatch: expected ${normAction}, got ${recovered}`);
   }
-  return true;
+  if (normalizeAddress(payload.pkpId, "payload.pkpId") !== normPkp) {
+    throw new Error(`keyBinding pkpId mismatch: expected ${normPkp}, got ${payload.pkpId}`);
+  }
+  if (typeof payload.publicKey !== "string") {
+    throw new Error("keyBinding missing publicKey");
+  }
+  const pubBytes = base64ToBytes(payload.publicKey);
+  if (pubBytes.length !== ml_kem768_x25519.lengths.publicKey) {
+    throw new Error(`keyBinding publicKey has invalid byte length (${pubBytes.length})`);
+  }
+
+  if (isBundle) {
+    const b = bundleOrBinding;
+    const checks = [
+      ["publicKey", b.publicKey, payload.publicKey],
+      ["keyId", b.keyId, payload.keyId],
+      ["alg", b.alg, payload.alg],
+      ["mode", b.mode, payload.mode],
+      ["wrapSource", b.wrapSource, payload.wrapSource],
+      [
+        "pkpId",
+        b.pkpId ? normalizeAddress(b.pkpId, "bundle.pkpId") : null,
+        normalizeAddress(payload.pkpId, "payload.pkpId"),
+      ],
+      [
+        "authorizedDecryptor",
+        b.authorizedDecryptor ? normalizeAddress(b.authorizedDecryptor, "bundle.authorizedDecryptor") : null,
+        payload.authorizedDecryptor ?? null,
+      ],
+    ];
+    for (const [field, actual, signed] of checks) {
+      if (actual !== undefined && actual !== signed) {
+        throw new Error(`Public bundle field '${field}' does not match signed keyBinding`);
+      }
+    }
+    if (b.lockAllowlist !== undefined && Boolean(b.lockAllowlist) !== Boolean(payload.lockAllowlist)) {
+      throw new Error("Public bundle field 'lockAllowlist' does not match signed keyBinding");
+    }
+    if (
+      b.lockOwnerDelete !== undefined &&
+      Boolean(b.lockOwnerDelete) !== Boolean(payload.lockOwnerDelete)
+    ) {
+      throw new Error("Public bundle field 'lockOwnerDelete' does not match signed keyBinding");
+    }
+  }
+
+  return payload;
 }
 
 /**
- * Sign a short-lived decrypt authorization bound to this exact ciphertext and
- * ephemeral response public key (when `authorizedDecryptor` is set on the key).
+ * Sign a short-lived decrypt authorization bound to this exact normalized ciphertext
+ * and ephemeral response public key (when `authorizedDecryptor` is set on the key).
  */
 export async function signDecryptAuth(
   wallet,
   { keyId, ciphertext, responsePublicKey = null, returnMode = "pq", ttlSeconds = 120 }
 ) {
   const expiresAt = Math.floor(Date.now() / 1000) + ttlSeconds;
-  const ciphertextHash = await sha256Hex(utf8(canonical(ciphertext)));
+  const normalizedCt = {
+    v: ciphertext.v,
+    alg: ciphertext.alg,
+    keyId: ciphertext.keyId ?? null,
+    context: ciphertext.context ?? null,
+    kemCt: ciphertext.kemCt,
+    iv: ciphertext.iv,
+    ct: ciphertext.ct,
+  };
+  const ciphertextHash = await sha256Hex(utf8(canonical(normalizedCt)));
   const responsePublicKeyHash = responsePublicKey ? await sha256Hex(utf8(responsePublicKey)) : null;
   const payload = {
     v: PROTOCOL_VERSION,
@@ -166,10 +263,12 @@ export async function signRewrapAuth(
     v: PROTOCOL_VERSION,
     domain: "lit-pq/rewrap-auth/v1",
     keyId,
-    oldPkpId: oldPkpId.toLowerCase(),
-    newPkpId: newPkpId.toLowerCase(),
+    oldPkpId: normalizeAddress(oldPkpId, "oldPkpId"),
+    newPkpId: normalizeAddress(newPkpId, "newPkpId"),
     newMode,
-    newAuthorizedDecryptor: newAuthorizedDecryptor ? newAuthorizedDecryptor.toLowerCase() : null,
+    newAuthorizedDecryptor: newAuthorizedDecryptor
+      ? normalizeAddress(newAuthorizedDecryptor, "newAuthorizedDecryptor")
+      : null,
     expiresAt,
   };
   const signature = await wallet.signMessage(canonical(payload));
@@ -193,25 +292,63 @@ export async function signDeleteAuth(wallet, { keyId, ttlSeconds = 120 }) {
 }
 
 /**
- * Mint a short-lived, single-use upload grant from `lit-payments` (`/pq/v1/upload_grant`)
- * pinned to a specific Lit Action CID identity (`actionAddress`) and optional Vault PKP.
+ * Sign a short-lived action-allowlist rotation authorization (successor path
+ * for locked keys that have `authorizedDecryptor` bound in their AAD).
  */
-export async function mintUploadGrant(storeUrl, apiKey, { actionAddress, pkpId = null }) {
+export async function signRotateActionsAuth(
+  wallet,
+  { keyId, allowedActionAddresses, ttlSeconds = 120 }
+) {
+  const expiresAt = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const normalized = [];
+  for (const raw of allowedActionAddresses) {
+    const addr = normalizeAddress(raw, "allowedActionAddresses[]");
+    if (!normalized.includes(addr)) normalized.push(addr);
+  }
+  const payload = {
+    v: PROTOCOL_VERSION,
+    domain: "lit-pq/rotate-actions-auth/v1",
+    keyId,
+    allowedActionAddresses: normalized,
+    expiresAt,
+  };
+  const signature = await wallet.signMessage(canonical(payload));
+  return { expiresAt, signature };
+}
+
+/**
+ * Mint a short-lived, single-use, tenant- & audience-bound operation grant from
+ * `lit-payments` (`POST /pq/v1/grants`).
+ *
+ * - `op: "put" | "update" | "delete" | "rotate_actions"` requires account owner
+ *   credentials (master API key or ChainSecured `X-Wallet-Auth`).
+ * - `op: "fetch"` accepts either an account usage key or owner credentials.
+ */
+export async function mintOpGrant(
+  storeUrl,
+  apiKey,
+  { op, actionAddress, keyId = null, pkpId = null, allowLock = false }
+) {
   const base = storeUrl.replace(/\/+$/, "");
-  const res = await fetch(`${base}/pq/v1/upload_grant`, {
+  const bodyObj = {
+    op,
+    action_address: normalizeAddress(actionAddress, "actionAddress"),
+    allow_lock: Boolean(allowLock),
+  };
+  if (keyId != null) bodyObj.key_id = keyId;
+  if (pkpId != null) bodyObj.pkp_id = normalizeAddress(pkpId, "pkpId");
+
+  const res = await fetch(`${base}/pq/v1/grants`, {
     method: "POST",
     headers: {
       "X-Api-Key": apiKey,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({
-      action_address: actionAddress,
-      pkp_id: pkpId,
-    }),
+    body: JSON.stringify(bodyObj),
   });
   const body = await res.json();
-  if (!res.ok || !body?.ok || !body.upload_grant) {
-    throw new Error(`upload_grant failed (${res.status}): ${JSON.stringify(body)}`);
+  if (!res.ok || !body?.ok || !body.grant) {
+    throw new Error(`mint grant (${op}) failed (${res.status}): ${JSON.stringify(body)}`);
   }
   return body;
 }
@@ -244,6 +381,13 @@ function buildCiphertextAad(keyId, context) {
   );
 }
 
+export function normalizeAddress(value, label = "address") {
+  if (typeof value !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(value.trim())) {
+    throw new Error(`${label} must be a valid 0x-prefixed EVM address`);
+  }
+  return getAddress(value.trim()).toLowerCase();
+}
+
 export function canonical(value) {
   if (value === null || typeof value === "boolean" || typeof value === "string") {
     return JSON.stringify(value);
@@ -268,6 +412,19 @@ export async function sha256Hex(bytes) {
 
 function utf8(str) {
   return new TextEncoder().encode(str);
+}
+
+export function parseHexBytes(value, expectedLen, label = "hex") {
+  if (typeof value !== "string") throw new Error(`${label} must be hex string`);
+  const clean = value.replace(/^0x/i, "");
+  if (clean.length !== expectedLen * 2 || !/^[0-9a-fA-F]+$/.test(clean)) {
+    throw new Error(`${label} must be ${expectedLen} bytes (${expectedLen * 2} hex chars)`);
+  }
+  const out = new Uint8Array(expectedLen);
+  for (let i = 0; i < expectedLen; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
 }
 
 export function bytesToHex(bytes) {

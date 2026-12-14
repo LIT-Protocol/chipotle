@@ -119,7 +119,7 @@ Public:
 - `GET /api/litkey/quote` — public LITKEY quote for the end-user payment page; includes `crediting_paused` and omits an effective credit rate while paused.
 - `GET /api/litkey/payment-config` — public Base mainnet payment config: chain id, LITKEY token address, and payment gateway address. Fails closed with `503` if chain verification is not configured.
 - `/auth/v1/*` — dashboard email/password storage service (signup verification, login, encrypted API-key envelopes, password/email changes). Gated on the dashboard `Origin` + `X-Chipotle-Auth` header, not operator sessions; off (503) unless `DASHBOARD_AUTH_SECRET` is set. See [Dashboard password login](#dashboard-password-login).
-- `/pq/v1/*` — post-quantum key-envelope store for Lit Actions (`POST /pq/v1/upload_grant`, `POST /pq/v1/keys`, `POST /pq/v1/keys/<id>/fetch`, `PUT /pq/v1/keys/<id>`, `POST /pq/v1/keys/<id>/delete`, `GET /pq/v1/keys`, `PATCH /pq/v1/keys/<id>/actions`, `DELETE /pq/v1/keys/<id>`). Stores TEE-wrapped PQ seeds encrypted a second time at rest under `PQ_STORE_ENCRYPTION_KEY`; off (503) unless `PQ_STORE_ENCRYPTION_KEY` is set. See [Post-quantum key-envelope store](#post-quantum-key-envelope-store).
+- `/pq/v1/*` — post-quantum key-envelope store for Lit Actions (`POST /pq/v1/grants`, `POST /pq/v1/keys`, `POST /pq/v1/keys/<id>/fetch`, `PUT /pq/v1/keys/<id>`, `POST /pq/v1/keys/<id>/delete`, `POST /pq/v1/keys/<id>/actions`, `GET /pq/v1/keys`, `PATCH /pq/v1/keys/<id>/actions`, `DELETE /pq/v1/keys/<id>`). Stores TEE-wrapped PQ seeds encrypted a second time at rest under a versioned `PQ_STORE_ENCRYPTION_KEY` keyring, gated by single-use audience- and tenant-bound grants + CID signatures + rate limiting; off (503) unless `PQ_STORE_ENCRYPTION_KEY` is set. See [Post-quantum key-envelope store](#post-quantum-key-envelope-store).
 - `POST /api/litkey/payment-claim` — wallet-scoped transaction claim for the browser payment page. Accepts `{ "tx_hash": "0x…", "wallet": "0x…" }`, fetches the transaction receipt, verifies the configured gateway emitted the expected `Payment` event for that wallet, and applies credit idempotently from that receipt.
 
 Authenticated (operator session cookie required):
@@ -514,16 +514,28 @@ goes through the existing `RESEND_API_KEY`/`MAIL_FROM`.
 
 ## Post-quantum key-envelope store
 
-`src/pq_store/` serves `/pq/v1/*` for post-quantum hybrid encryption Lit Actions (`examples/post-quantum-encryption/`): the Lit Action generates a random X-Wing / ML-KEM seed inside the Chipotle TEE, wraps it under the Vault PKP (plus an optional independent non-EC secret), and POSTs the tiny `wrappedSeed` blob directly from the TEE using a single-use HMAC upload grant. This service encrypts `wrappedSeed` a second time at rest under a pure-symmetric 256-bit key (`PQ_STORE_ENCRYPTION_KEY`, AES-256-GCM, `key_id` + `owner_wallet` as AAD) and only serves it back to an allowlisted Lit Action CID identity (proven via a fresh EIP-191 signature).
+`src/pq_store/` serves `/pq/v1/*` for post-quantum hybrid encryption Lit Actions (`examples/post-quantum-encryption/`): the Lit Action generates a random X-Wing / ML-KEM seed inside the Chipotle TEE, wraps it under the Vault PKP (plus an optional independent non-EC secret), and POSTs the tiny `wrappedSeed` blob directly from the TEE. Every action-signed operation (`put`, `fetch`, `update`, `delete`, `rotate_actions`) requires BOTH an audience- and tenant-bound single-use grant minted via `POST /pq/v1/grants` (redeemed atomically in `pq_store_used_grants`) AND a fresh audience-bound EIP-191 signature (`auth.alg: "eip191-secp256k1"`) from an allowlisted Lit Action CID identity. `wrappedSeed` is encrypted a second time at rest under a versioned pure-symmetric 256-bit keyring (`PQ_STORE_ENCRYPTION_KEY`, AES-256-GCM, `kv{version}|key_id|owner_wallet` as AAD), with CAS protection on `PUT`, per-IP + per-account rate limiting, optional per-key non-EC `fetch_secret_sha256`, `PQ_STORE_DISABLE_EC_FETCH`, and owner-consented locked keys (`lock_allowlist`, `lock_owner_delete`) with an action-signed successor path (`POST /pq/v1/keys/<id>/actions`).
 
-Variables (the feature is off and answers 503 until `PQ_STORE_ENCRYPTION_KEY` is set):
+Variables (the feature is off and answers 503 until `PQ_STORE_ENCRYPTION_KEY` is set; back up this key in an external KMS/vault):
 
 ```sh
 PQ_STORE_ENCRYPTION_KEY=$(openssl rand -base64 32)  # >=32 bytes base64 or 64-char hex, distinct per environment
-# optional
+# optional keyring & migration settings
+PQ_STORE_KEY_VERSION=1                              # active enc_key_version (>=1); bump when rotating keys
+PQ_STORE_PREVIOUS_ENCRYPTION_KEYS=                  # comma-separated "<ver>:<key>" for zero-downtime rotation
+PQ_STORE_AUDIENCE=https://payments.litprotocol.com  # defaults to canonical origin of PUBLIC_BASE_URL
+PQ_STORE_DISABLE_EC_FETCH=false                     # pre-Q-Day switch: block EC-only fetch on keys without fetch_secret
+# optional quotas, TTLs & rate limits
 PQ_STORE_MAX_KEYS_PER_ACCOUNT=500
+PQ_STORE_MAX_LOCKED_KEYS_PER_ACCOUNT=50
 PQ_STORE_MAX_BODY_BYTES=16384
-PQ_STORE_GRANT_TTL_SECONDS=300
+PQ_STORE_GRANT_TTL_SECONDS=300                      # 30..=300 (put grants)
+PQ_STORE_OP_GRANT_TTL_SECONDS=60                    # 15..=60 (fetch/update/delete/rotate_actions grants)
+PQ_STORE_RATE_LIMIT_ENABLED=true
+PQ_STORE_IP_RATE_LIMIT_BURST=60
+PQ_STORE_IP_RATE_LIMIT_PER_MIN=60
+PQ_STORE_ACCOUNT_RATE_LIMIT_BURST=120
+PQ_STORE_ACCOUNT_RATE_LIMIT_PER_MIN=120
 ```
 
 ## Operator allowlist

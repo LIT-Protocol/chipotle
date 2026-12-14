@@ -10,24 +10,28 @@
 //
 //   2. Unified two-tier key-wrapping (Option 1 + optional Option 2):
 //      - Mode 1 ("pkp-only", default): the 32-byte seed is wrapped with AES-256-GCM
-//        under HKDF-SHA256(pkpKey).
-//      - Mode 2 ("split", hardened / paranoid): caller also supplies an independent
-//        32-byte non-EC symmetric secret (`externalSecret` — e.g. from an HSM/KMS,
-//        Argon2id passphrase, WebAuthn PRF, or Shamir share). The TEE mixes
+//        under HKDF-SHA256(pkpKey), tagged with `wrapSource: "dstack-k256-pkp/v1"`.
+//      - Mode 2 ("split", hardened / zero-gap HNDL): caller also supplies an
+//        independent 32-byte non-EC symmetric secret (`externalSecret` — e.g. from an
+//        HSM/KMS, Argon2id passphrase, WebAuthn PRF, or Shamir share). The TEE mixes
 //        HKDF-SHA256(pkpKey || externalSecret) and binds `mode: "split"` in GCM AAD.
-//        Even if `wrappedSeed` itself leaks publicly AND every EC key is broken on
-//        Q-Day, the seed still cannot be unwrapped without `externalSecret`.
+//        Even if `wrappedSeed` leaks AND every EC key is broken on Q-Day, the seed
+//        still cannot be unwrapped without `externalSecret`.
+//      - Every envelope also binds a PKP-derived HMAC (`pkpMac`) so every decrypt,
+//        rewrap, rotate_actions, and delete proves Chipotle on-chain PKP permission.
 //
 //   3. Direct TEE-to-Railway Private Key-Envelope Store (recommended):
-//      When `storeUrl` is provided (e.g. Lit's `lit-payments` `/pq/v1/*` service on
-//      Railway, over X25519MLKEM768 + AES-256-GCM TLS 1.3):
-//        - `keygen` POSTs `wrappedSeed` directly from inside the TEE using a single-use
-//          upload grant + this action's CID-derived EIP-191 signature. `wrappedSeed`
-//          never leaves the TEE <-> Railway boundary and is encrypted a second time at
-//          rest in Postgres under Railway's pure-symmetric `PQ_STORE_ENCRYPTION_KEY`.
-//        - `decrypt` / `rewrap` / `delete` authenticate directly to Railway with a
-//          fresh EIP-191 signature from `Lit.Actions.getLitActionPrivateKey()` — only
-//          this exact immutable action CID running in the TEE can fetch `wrappedSeed`.
+//      When `storeUrl` is provided (MUST match the CID-pinned `ALLOWED_STORE_ORIGINS`
+//      allowlist — arbitrary caller-supplied hosts are rejected to prevent relay):
+//        - Every store op (`put`, `fetch`, `update`, `delete`, `rotate_actions`)
+//          requires BOTH a short-lived, single-use, tenant- & audience-bound grant
+//          minted via `POST /pq/v1/grants` AND a fresh audience-bound EIP-191
+//          signature (`auth.alg: "eip191-secp256k1"`) from this action's CID key.
+//        - Optional per-key non-EC `fetchSecretSha256` / `fetchSecret` gates live
+//          fetches independently of Lit's EC root (and survives `PQ_STORE_DISABLE_EC_FETCH`).
+//        - Optional owner-consented lock flags (`lockAllowlist`, `lockOwnerDelete`)
+//          prevent owner allowlist injection or unilateral deletion, while
+//          `op: "rotate_actions"` provides an action-signed successor migration path.
 //      Omit `storeUrl` to fall back to returning/passing `wrappedSeed` manually
 //      (for local tests or self-hosted storage).
 //
@@ -37,19 +41,21 @@
 //      - Decryption runs inside the TEE after gating, and re-encrypts the plaintext
 //        to the caller's ephemeral X-Wing `responsePublicKey` before returning.
 //
-//   5. Zero-re-encryption upgrade path (`rewrap`) + forward secrecy (`delete`):
+//   5. Zero-re-encryption upgrade path (`rewrap`), CID migration (`rotate_actions`),
+//      and key erasure (`delete`):
 //      Re-wrap the exact same X-Wing seed across modes, PKPs, or onto Lit's future
 //      PQ-rooted KMS + Ethereum SLH-DSA / leanSPHINCS upgrade — without re-encrypting
-//      stored ciphertexts. Call `delete` to permanently destroy `wrappedSeed` after
-//      ephemeral compute (e.g., closing a dark-pool epoch).
+//      stored ciphertexts.
 //
 // Operations (selected by `params.op`):
-//   "keygen"  -> generate random X-Wing keypair, wrap seed, store in Railway (or return)
-//   "decrypt" -> fetch/unwrap seed, verify policy, decapsulate & decrypt, re-seal to caller
-//   "rewrap"  -> unwrap seed from old PKP/mode, re-wrap under new PKP/mode, update store
-//   "delete"  -> hard-delete stored wrappedSeed from Railway (forward secrecy)
+//   "keygen"         -> generate random X-Wing keypair, wrap seed, store in Railway (or return)
+//   "decrypt"        -> fetch/unwrap seed, verify policy, decapsulate & decrypt, re-seal to caller
+//   "rewrap"         -> unwrap seed from old PKP/mode, re-wrap under new PKP/mode, CAS-update store
+//   "delete"         -> verify PKP possession + decryptor policy, hard-delete wrappedSeed
+//   "rotate_actions" -> verify PKP possession + decryptor policy, rotate allowlisted CIDs on store
 //
-// Pinned ESM import from jsDelivr (verified by Chipotle's SHA-384 loader).
+// Pinned ESM import from jsDelivr (fetched by Chipotle's Deno runtime; pin an inline
+// `#sha384-...` fragment if you want strict subresource integrity inside the CID).
 // Swap `ml_kem768_x25519` for `ml_kem768` or `ml_kem1024` from
 // `@noble/post-quantum@0.7.1/ml-kem.js/+esm` if you prefer pure ML-KEM.
 import { ml_kem768_x25519 } from "@noble/post-quantum@0.7.1/hybrid.js/+esm";
@@ -57,6 +63,8 @@ import { ml_kem768_x25519 } from "@noble/post-quantum@0.7.1/hybrid.js/+esm";
 const PROTOCOL_VERSION = 1;
 const KEM_ALG = "X-Wing";
 const DATA_ALG = "X-Wing+AES-256-GCM";
+const WRAP_SOURCE = "dstack-k256-pkp/v1";
+const AUTH_ALG = "eip191-secp256k1";
 const MAX_AUTH_TTL_SECONDS = 300;
 const STORE_SIG_TTL_SECONDS = 90;
 const CLOCK_SKEW_SECONDS = 30;
@@ -66,10 +74,11 @@ const STORE_FETCH_TIMEOUT_MS = 10_000;
 // into this action's immutable IPFS CID (defense-in-depth beyond per-key AAD).
 const PINNED_DECRYPTOR_ADDRESS = "";
 
-// Optional: hardcode your Railway PQ key-envelope store origin here (e.g.
-// "https://payments.litprotocol.com") to bind the trusted store into the action's CID
-// so callers cannot redirect `wrappedSeed` to an untrusted URL.
-const PINNED_STORE_ORIGIN = "";
+// Hardcoded allowlist of trusted PQ key-envelope store origins pinned into this
+// action's immutable IPFS CID. Callers CANNOT redirect signed store requests to
+// an arbitrary URL (preventing cross-tenant relay attacks). If you self-host
+// `lit-payments`, edit this array (which intentionally produces a distinct CID).
+const ALLOWED_STORE_ORIGINS = Object.freeze(["https://payments.litprotocol.com"]);
 
 async function main(params) {
   if (!params || typeof params !== "object") {
@@ -85,6 +94,8 @@ async function main(params) {
       return handleRewrap(params);
     case "delete":
       return handleDelete(params);
+    case "rotate_actions":
+      return handleRotateActions(params);
     default:
       return { ok: false, error: "unsupported_operation" };
   }
@@ -96,33 +107,45 @@ async function main(params) {
 // js_params:
 //   op                   "keygen"
 //   pkpId                Vault PKP Ethereum address (in the same group as this action)
-//   storeUrl             (recommended) Base URL of lit-payments `/pq/v1` store
-//   uploadGrant          (required when storeUrl is set) Single-use grant from
-//                        `POST /pq/v1/upload_grant`
+//   storeUrl             (recommended) Origin in ALLOWED_STORE_ORIGINS
+//   storeGrant           (required when storeUrl is set) Single-use `op: "put"` grant
 //   externalSecret       (optional) 32-byte hex non-EC secret -> enables "split" mode
+//   fetchSecretSha256    (optional) 64-hex SHA-256 of a 32-byte non-EC fetch secret
 //   authorizedDecryptor  (optional) EVM address locked into wrappedSeed AAD
+//   lockAllowlist        (optional, bool) Freeze owner allowlist PATCH (requires allow_lock grant)
+//   lockOwnerDelete      (optional, bool) Freeze owner DELETE (requires allow_lock grant)
+//   keyExpiresAt         (optional, int)  Unix timestamp when locks expire (> now + 60)
+//   returnWrappedSeed    (optional, bool) Opt-in offline backup copy in hosted mode (default false)
 //   challenge            (optional) 32-byte hex caller nonce echoed in keyBinding
 async function handleKeygen(params) {
-  const pkpId = normalizeAddress(params.pkpId, "pkpId");
-  const authorizedDecryptor = normalizeOptionalDecryptor(params.authorizedDecryptor);
-  const challenge =
-    params.challenge == null ? null : requireHexBytes(params.challenge, 32, "challenge");
-  const externalSecret =
-    params.externalSecret == null
-      ? null
-      : parseHexBytes(params.externalSecret, 32, "externalSecret");
-  const mode = externalSecret ? "split" : "pkp-only";
-  const storeOrigin = resolveStoreOrigin(params.storeUrl);
-
-  if (storeOrigin && (typeof params.uploadGrant !== "string" || !params.uploadGrant.trim())) {
-    zeroBytes(externalSecret);
-    return { ok: false, error: "upload_grant_required" };
-  }
-
+  let externalSecret = null;
   let pkpBytes = null;
   let seed = null;
 
   try {
+    const pkpId = normalizeAddress(params.pkpId, "pkpId");
+    const authorizedDecryptor = normalizeOptionalDecryptor(params.authorizedDecryptor);
+    const challenge =
+      params.challenge == null ? null : requireHexBytes(params.challenge, 32, "challenge");
+    const fetchSecretSha256 =
+      params.fetchSecretSha256 == null ? null : requireLowerHex(params.fetchSecretSha256, 32, "fetchSecretSha256");
+    const lockAllowlist = Boolean(params.lockAllowlist);
+    const lockOwnerDelete = Boolean(params.lockOwnerDelete);
+    const keyExpiresAt =
+      params.keyExpiresAt == null ? null : requireSafeInteger(params.keyExpiresAt, "keyExpiresAt");
+    const returnWrappedSeed = params.returnWrappedSeed === true;
+
+    externalSecret =
+      params.externalSecret == null
+        ? null
+        : parseHexBytes(params.externalSecret, 32, "externalSecret");
+    const mode = externalSecret ? "split" : "pkp-only";
+    const storeOrigin = resolveStoreOrigin(params.storeUrl);
+
+    if (storeOrigin && (typeof params.storeGrant !== "string" || !params.storeGrant.trim())) {
+      return { ok: false, error: "store_grant_required" };
+    }
+
     // Generate 32 bytes of independent TEE entropy — NEVER derived from any EC key.
     seed = crypto.getRandomValues(new Uint8Array(ml_kem768_x25519.lengths.seed));
     const { publicKey } = ml_kem768_x25519.keygen(seed);
@@ -135,6 +158,7 @@ async function handleKeygen(params) {
       pkpBytes,
       externalSecret,
       mode,
+      wrapSource: WRAP_SOURCE,
       pkpId,
       keyId,
       authorizedDecryptor,
@@ -143,18 +167,23 @@ async function handleKeygen(params) {
     const actionWallet = new ethers.Wallet(await Lit.Actions.getLitActionPrivateKey());
 
     // Direct TEE POST to Railway private key-envelope store (wrappedSeed never
-    // leaves the TEE <-> Railway boundary).
+    // leaves the TEE <-> Railway boundary unless returnWrappedSeed is explicitly true).
     if (storeOrigin) {
       await storePutWrappedSeed({
         storeOrigin,
-        uploadGrant: params.uploadGrant.trim(),
+        storeGrant: params.storeGrant.trim(),
         actionWallet,
         keyId,
         pkpId,
         alg: KEM_ALG,
         mode,
+        wrapSource: WRAP_SOURCE,
         publicKey: publicKeyB64,
         wrappedSeed,
+        fetchSecretSha256,
+        lockAllowlist,
+        lockOwnerDelete,
+        keyExpiresAt,
       });
     }
 
@@ -164,8 +193,12 @@ async function handleKeygen(params) {
     const keyBinding = await signKeyBinding(actionWallet, {
       keyId,
       mode,
+      wrapSource: WRAP_SOURCE,
       pkpId,
       authorizedDecryptor,
+      lockAllowlist: storeOrigin ? lockAllowlist : false,
+      lockOwnerDelete: storeOrigin ? lockOwnerDelete : false,
+      keyExpiresAt: storeOrigin ? keyExpiresAt : null,
       publicKey: publicKeyB64,
       challenge: challenge ? bytesToHex(challenge) : null,
     });
@@ -176,14 +209,18 @@ async function handleKeygen(params) {
       alg: KEM_ALG,
       keyId,
       mode,
+      wrapSource: WRAP_SOURCE,
       pkpId,
       authorizedDecryptor,
+      hasFetchSecret: Boolean(fetchSecretSha256),
+      lockAllowlist: storeOrigin ? lockAllowlist : false,
+      lockOwnerDelete: storeOrigin ? lockOwnerDelete : false,
+      keyExpiresAt: storeOrigin ? keyExpiresAt : null,
       publicKey: publicKeyB64,
       keyBinding,
       stored: Boolean(storeOrigin),
     };
-    // Only return `wrappedSeed` to the caller when operating in self-hosted/local mode.
-    if (!storeOrigin) {
+    if (!storeOrigin || returnWrappedSeed) {
       response.wrappedSeed = wrappedSeed;
     }
     return response;
@@ -200,7 +237,9 @@ async function handleKeygen(params) {
 // js_params:
 //   op                      "decrypt"
 //   pkpId                   Vault PKP Ethereum address
-//   storeUrl                (hosted mode) Base URL of lit-payments `/pq/v1` store
+//   storeUrl                (hosted mode) Origin in ALLOWED_STORE_ORIGINS
+//   fetchGrant              (hosted mode) Single-use `op: "fetch"` grant
+//   fetchSecret             (optional) 32-byte hex non-EC secret if key requires one
 //   keyId                   (hosted mode) 32-hex key identifier to fetch from storeUrl
 //   wrappedSeed             (self-hosted mode) Wrapped-seed envelope supplied directly
 //   ciphertext              Public X-Wing + AES-256-GCM ciphertext envelope
@@ -213,143 +252,152 @@ async function handleKeygen(params) {
 //                           | "plaintext" (requires explicit allowPlaintext: true)
 //   allowPlaintext          Must be true to use returnMode === "plaintext"
 async function handleDecrypt(params) {
-  const pkpId = normalizeAddress(params.pkpId, "pkpId");
-  const ciphertext = validateCiphertextShape(params.ciphertext);
-  const storeOrigin = resolveStoreOrigin(params.storeUrl);
-
-  const returnMode = params.returnMode || "pq";
-  let responsePubBytes = null;
-  if (returnMode === "pq") {
-    if (typeof params.responsePublicKey !== "string") {
-      return { ok: false, error: "response_public_key_required" };
-    }
-    responsePubBytes = base64ToBytes(params.responsePublicKey);
-    if (responsePubBytes.length !== ml_kem768_x25519.lengths.publicKey) {
-      return { ok: false, error: "invalid_response_public_key_length" };
-    }
-  } else if (returnMode === "plaintext") {
-    if (params.allowPlaintext !== true) {
-      return { ok: false, error: "plaintext_response_not_allowed" };
-    }
-  } else if (returnMode !== "sha256") {
-    return { ok: false, error: "invalid_return_mode" };
-  }
-
-  let rawWrappedSeed = params.wrappedSeed;
-  if (storeOrigin) {
-    const keyId = requireKeyId(params.keyId || ciphertext.keyId);
-    const actionWallet = new ethers.Wallet(await Lit.Actions.getLitActionPrivateKey());
-    rawWrappedSeed = await storeFetchWrappedSeed({ storeOrigin, actionWallet, keyId });
-  }
-
-  const wrappedSeed = validateWrappedSeedShape(rawWrappedSeed, pkpId);
-  if (ciphertext.keyId && ciphertext.keyId !== wrappedSeed.keyId) {
-    return { ok: false, error: "key_id_mismatch" };
-  }
-
-  // Enforce mode match BEFORE requesting the Vault PKP private key.
   let externalSecret = null;
-  if (wrappedSeed.mode === "split") {
-    if (params.externalSecret == null) {
-      return { ok: false, error: "external_secret_required" };
-    }
-    externalSecret = parseHexBytes(params.externalSecret, 32, "externalSecret");
-  } else if (params.externalSecret != null) {
-    return { ok: false, error: "unexpected_external_secret_for_pkp_only_mode" };
-  }
-
-  // Policy gate BEFORE requesting the Vault PKP private key ("request the key last").
-  // Replace or extend this check with any JS gate: ERC-20/NFT balance, JWT verification,
-  // time-lock, warrant check, etc.
-  const requiredDecryptor = resolveRequiredDecryptor(wrappedSeed.authorizedDecryptor);
-  if (requiredDecryptor) {
-    const authOk = await verifyDecryptAuth({
-      expectedSigner: requiredDecryptor,
-      keyId: wrappedSeed.keyId,
-      ciphertext,
-      responsePublicKey: returnMode === "pq" ? params.responsePublicKey : null,
-      returnMode,
-      auth: params.auth,
-    });
-    if (!authOk) {
-      zeroBytes(externalSecret);
-      return { ok: false, error: "access_denied" };
-    }
-  }
-
   let pkpBytes = null;
   let seed = null;
   let sharedSecret = null;
   let plaintextBytes = null;
 
   try {
-    pkpBytes = await fetchPkpBytes(pkpId);
-    seed = await unwrapSeed({ wrappedSeed, pkpBytes, externalSecret });
+    const pkpId = normalizeAddress(params.pkpId, "pkpId");
+    const ciphertext = validateCiphertextShape(params.ciphertext);
+    const storeOrigin = resolveStoreOrigin(params.storeUrl);
 
-    const kemCt = base64ToBytes(ciphertext.kemCt);
-    if (kemCt.length !== ml_kem768_x25519.lengths.cipherText) {
-      return { ok: false, error: "invalid_kem_ciphertext_length" };
+    const returnMode = params.returnMode || "pq";
+    let responsePubBytes = null;
+    if (returnMode === "pq") {
+      if (typeof params.responsePublicKey !== "string") {
+        return { ok: false, error: "response_public_key_required" };
+      }
+      responsePubBytes = base64ToBytes(params.responsePublicKey);
+      if (responsePubBytes.length !== ml_kem768_x25519.lengths.publicKey) {
+        return { ok: false, error: "invalid_response_public_key_length" };
+      }
+    } else if (returnMode === "plaintext") {
+      if (params.allowPlaintext !== true) {
+        return { ok: false, error: "plaintext_response_not_allowed" };
+      }
+    } else if (returnMode !== "sha256") {
+      return { ok: false, error: "invalid_return_mode" };
     }
-    const iv = base64ToBytes(ciphertext.iv);
-    if (iv.length !== 12) {
-      return { ok: false, error: "invalid_iv_length" };
-    }
-    const ct = base64ToBytes(ciphertext.ct);
 
-    // Reconstruct the KEM secret key from the unwrapped seed and decapsulate.
-    // Calling keygen(seed) works identically for X-Wing (32-byte seed) and pure
-    // ML-KEM-768/1024 (64-byte seed -> 2400/3168-byte expanded secretKey).
-    const { secretKey } = ml_kem768_x25519.keygen(seed);
+    let rawWrappedSeed = params.wrappedSeed;
+    if (storeOrigin) {
+      if (typeof params.fetchGrant !== "string" || !params.fetchGrant.trim()) {
+        return { ok: false, error: "fetch_grant_required" };
+      }
+      const keyId = requireKeyId(params.keyId || ciphertext.keyId);
+      const actionWallet = new ethers.Wallet(await Lit.Actions.getLitActionPrivateKey());
+      const fetched = await storeFetchWrappedSeed({
+        storeOrigin,
+        fetchGrant: params.fetchGrant.trim(),
+        fetchSecret: params.fetchSecret ?? null,
+        actionWallet,
+        keyId,
+      });
+      rawWrappedSeed = fetched.wrappedSeed;
+    }
+
+    const wrappedSeed = validateWrappedSeedShape(rawWrappedSeed, pkpId);
+    if (ciphertext.keyId && ciphertext.keyId !== wrappedSeed.keyId) {
+      return { ok: false, error: "key_id_mismatch" };
+    }
+
+    // Enforce mode match BEFORE requesting the Vault PKP private key.
+    if (wrappedSeed.mode === "split") {
+      if (params.externalSecret == null) {
+        return { ok: false, error: "external_secret_required" };
+      }
+      externalSecret = parseHexBytes(params.externalSecret, 32, "externalSecret");
+    } else if (params.externalSecret != null) {
+      return { ok: false, error: "unexpected_external_secret_for_pkp_only_mode" };
+    }
+
+    // Policy gate BEFORE requesting the Vault PKP private key ("request the key last").
+    const requiredDecryptor = resolveRequiredDecryptor(wrappedSeed.authorizedDecryptor);
+    if (requiredDecryptor) {
+      const authOk = await verifyDecryptAuth({
+        expectedSigner: requiredDecryptor,
+        keyId: wrappedSeed.keyId,
+        ciphertext,
+        responsePublicKey: returnMode === "pq" ? params.responsePublicKey : null,
+        returnMode,
+        auth: params.auth,
+      });
+      if (!authOk) {
+        return { ok: false, error: "access_denied" };
+      }
+    }
+
     try {
-      sharedSecret = ml_kem768_x25519.decapsulate(kemCt, secretKey);
-    } finally {
-      zeroBytes(secretKey);
-    }
-    const dek = await deriveDataKey(sharedSecret, kemCt, ciphertext.keyId || "");
-    const aad = buildCiphertextAad(ciphertext.keyId || null, ciphertext.context ?? null);
+      pkpBytes = await fetchPkpBytes(pkpId);
+      const macOk = await verifyPkpMac(pkpBytes, wrappedSeed);
+      if (!macOk) {
+        return { ok: false, error: "decryption_failed" };
+      }
+      seed = await unwrapSeed({ wrappedSeed, pkpBytes, externalSecret });
 
-    plaintextBytes = new Uint8Array(
-      await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, dek, ct)
-    );
+      const kemCt = base64ToBytes(ciphertext.kemCt);
+      if (kemCt.length !== ml_kem768_x25519.lengths.cipherText) {
+        return { ok: false, error: "invalid_kem_ciphertext_length" };
+      }
+      const iv = base64ToBytes(ciphertext.iv);
+      if (iv.length !== 12) {
+        return { ok: false, error: "invalid_iv_length" };
+      }
+      const ct = base64ToBytes(ciphertext.ct);
 
-    if (returnMode === "sha256") {
-      // Example of TEE-only consumption: plaintext never leaves the enclave.
-      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", plaintextBytes));
+      // Reconstruct the KEM secret key from the unwrapped seed and decapsulate.
+      const { secretKey } = ml_kem768_x25519.keygen(seed);
+      try {
+        sharedSecret = ml_kem768_x25519.decapsulate(kemCt, secretKey);
+      } finally {
+        zeroBytes(secretKey);
+      }
+      const dek = await deriveDataKey(sharedSecret, kemCt, ciphertext.keyId || "");
+      const aad = buildCiphertextAad(ciphertext.keyId || null, ciphertext.context ?? null);
+
+      plaintextBytes = new Uint8Array(
+        await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, dek, ct)
+      );
+
+      if (returnMode === "sha256") {
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", plaintextBytes));
+        return {
+          ok: true,
+          keyId: wrappedSeed.keyId,
+          returnMode: "sha256",
+          plaintextLength: plaintextBytes.length,
+          plaintextSha256: bytesToHex(digest),
+        };
+      }
+
+      if (returnMode === "plaintext") {
+        return {
+          ok: true,
+          keyId: wrappedSeed.keyId,
+          returnMode: "plaintext",
+          plaintext: new TextDecoder().decode(plaintextBytes),
+        };
+      }
+
+      // Default ("pq"): re-encrypt plaintext to caller's ephemeral X-Wing public key
+      // so plaintext never crosses the network on decrypt either.
+      const encryptedResponse = await pqEncryptBytes(responsePubBytes, plaintextBytes, {
+        keyId: wrappedSeed.keyId,
+        context: { domain: "lit-pq/response/v1", keyId: wrappedSeed.keyId },
+      });
+
       return {
         ok: true,
         keyId: wrappedSeed.keyId,
-        returnMode: "sha256",
-        plaintextLength: plaintextBytes.length,
-        plaintextSha256: bytesToHex(digest),
+        returnMode: "pq",
+        encryptedResponse,
       };
+    } catch (_err) {
+      // Single generic error on cryptographic failure.
+      return { ok: false, error: "decryption_failed" };
     }
-
-    if (returnMode === "plaintext") {
-      return {
-        ok: true,
-        keyId: wrappedSeed.keyId,
-        returnMode: "plaintext",
-        plaintext: new TextDecoder().decode(plaintextBytes),
-      };
-    }
-
-    // Default ("pq"): re-encrypt plaintext to caller's ephemeral X-Wing public key
-    // so plaintext never crosses the network on decrypt either.
-    const encryptedResponse = await pqEncryptBytes(responsePubBytes, plaintextBytes, {
-      keyId: wrappedSeed.keyId,
-      context: { domain: "lit-pq/response/v1", keyId: wrappedSeed.keyId },
-    });
-
-    return {
-      ok: true,
-      keyId: wrappedSeed.keyId,
-      returnMode: "pq",
-      encryptedResponse,
-    };
-  } catch (_err) {
-    // Return a single generic error on cryptographic failure so callers cannot
-    // distinguish wrong secret vs tampered AAD vs bad ciphertext.
-    return { ok: false, error: "decryption_failed" };
   } finally {
     zeroBytes(pkpBytes);
     zeroBytes(externalSecret);
@@ -365,7 +413,10 @@ async function handleDecrypt(params) {
 // js_params:
 //   op                      "rewrap"
 //   pkpId                   Current Vault PKP address
-//   storeUrl                (hosted mode) Base URL of lit-payments `/pq/v1` store
+//   storeUrl                (hosted mode) Origin in ALLOWED_STORE_ORIGINS
+//   fetchGrant              (hosted mode) Single-use `op: "fetch"` grant
+//   updateGrant             (hosted mode) Single-use `op: "update"` grant
+//   fetchSecret             (optional) 32-byte hex non-EC secret if key requires one
 //   keyId                   (hosted mode) 32-hex key identifier to rewrap in-place
 //   wrappedSeed             (self-hosted mode) Current wrappedSeed envelope
 //   externalSecret          Current 32-byte hex secret (required iff current mode === "split")
@@ -376,129 +427,171 @@ async function handleDecrypt(params) {
 //                             { expiresAt, signature }
 //   challenge               (optional) 32-byte hex nonce for refreshed keyBinding
 async function handleRewrap(params) {
-  const oldPkpId = normalizeAddress(params.pkpId, "pkpId");
-  const newPkpId = params.newPkpId ? normalizeAddress(params.newPkpId, "newPkpId") : oldPkpId;
-  const storeOrigin = resolveStoreOrigin(params.storeUrl);
-  const challenge =
-    params.challenge == null ? null : requireHexBytes(params.challenge, 32, "challenge");
-
-  let actionWallet = null;
-  let rawWrappedSeed = params.wrappedSeed;
-  if (storeOrigin) {
-    const keyId = requireKeyId(params.keyId);
-    actionWallet = new ethers.Wallet(await Lit.Actions.getLitActionPrivateKey());
-    rawWrappedSeed = await storeFetchWrappedSeed({ storeOrigin, actionWallet, keyId });
-  }
-
-  const wrappedSeed = validateWrappedSeedShape(rawWrappedSeed, oldPkpId);
-  const newAuthorizedDecryptor =
-    params.newAuthorizedDecryptor === undefined
-      ? wrappedSeed.authorizedDecryptor
-      : normalizeOptionalDecryptor(params.newAuthorizedDecryptor);
-
   let oldExternalSecret = null;
-  if (wrappedSeed.mode === "split") {
-    if (params.externalSecret == null) {
-      return { ok: false, error: "external_secret_required" };
-    }
-    oldExternalSecret = parseHexBytes(params.externalSecret, 32, "externalSecret");
-  } else if (params.externalSecret != null) {
-    return { ok: false, error: "unexpected_external_secret_for_pkp_only_mode" };
-  }
-
-  const newExternalSecret =
-    params.newExternalSecret == null
-      ? null
-      : parseHexBytes(params.newExternalSecret, 32, "newExternalSecret");
-  const newMode = newExternalSecret ? "split" : "pkp-only";
-
-  // Prevent stripping or altering authorizedDecryptor without the current decryptor's signature.
-  const requiredDecryptor = resolveRequiredDecryptor(wrappedSeed.authorizedDecryptor);
-  if (requiredDecryptor) {
-    const authOk = await verifyRewrapAuth({
-      expectedSigner: requiredDecryptor,
-      keyId: wrappedSeed.keyId,
-      oldPkpId,
-      newPkpId,
-      newMode,
-      newAuthorizedDecryptor,
-      auth: params.auth,
-    });
-    if (!authOk) {
-      zeroBytes(oldExternalSecret);
-      zeroBytes(newExternalSecret);
-      return { ok: false, error: "access_denied" };
-    }
-  }
-
+  let newExternalSecret = null;
   let oldPkpBytes = null;
   let newPkpBytes = null;
   let seed = null;
 
   try {
-    oldPkpBytes = await fetchPkpBytes(oldPkpId);
-    seed = await unwrapSeed({
-      wrappedSeed,
-      pkpBytes: oldPkpBytes,
-      externalSecret: oldExternalSecret,
-    });
+    const oldPkpId = normalizeAddress(params.pkpId, "pkpId");
+    const newPkpId = params.newPkpId ? normalizeAddress(params.newPkpId, "newPkpId") : oldPkpId;
+    const storeOrigin = resolveStoreOrigin(params.storeUrl);
+    const challenge =
+      params.challenge == null ? null : requireHexBytes(params.challenge, 32, "challenge");
 
-    newPkpBytes = newPkpId === oldPkpId ? oldPkpBytes : await fetchPkpBytes(newPkpId);
-    const { publicKey } = ml_kem768_x25519.keygen(seed);
-    const publicKeyB64 = bytesToBase64(publicKey);
-
-    const newWrappedSeed = await wrapSeed({
-      seed,
-      pkpBytes: newPkpBytes,
-      externalSecret: newExternalSecret,
-      mode: newMode,
-      pkpId: newPkpId,
-      keyId: wrappedSeed.keyId,
-      authorizedDecryptor: newAuthorizedDecryptor,
-    });
-
-    if (!actionWallet) {
-      actionWallet = new ethers.Wallet(await Lit.Actions.getLitActionPrivateKey());
-    }
+    let actionWallet = null;
+    let rawWrappedSeed = params.wrappedSeed;
+    let prevWrappedSeedSha256 = null;
+    let lockAllowlist = false;
+    let lockOwnerDelete = false;
+    let keyExpiresAt = null;
 
     if (storeOrigin) {
-      await storeUpdateWrappedSeed({
+      if (typeof params.fetchGrant !== "string" || !params.fetchGrant.trim()) {
+        return { ok: false, error: "fetch_grant_required" };
+      }
+      if (typeof params.updateGrant !== "string" || !params.updateGrant.trim()) {
+        return { ok: false, error: "update_grant_required" };
+      }
+      const keyId = requireKeyId(params.keyId);
+      actionWallet = new ethers.Wallet(await Lit.Actions.getLitActionPrivateKey());
+      const fetched = await storeFetchWrappedSeed({
         storeOrigin,
+        fetchGrant: params.fetchGrant.trim(),
+        fetchSecret: params.fetchSecret ?? null,
         actionWallet,
-        keyId: wrappedSeed.keyId,
-        pkpId: newPkpId,
-        mode: newMode,
-        wrappedSeed: newWrappedSeed,
+        keyId,
       });
+      rawWrappedSeed = fetched.wrappedSeed;
+      prevWrappedSeedSha256 = fetched.wrappedSeedSha256;
+      lockAllowlist = fetched.lockAllowlist;
+      lockOwnerDelete = fetched.lockOwnerDelete;
+      keyExpiresAt = fetched.expiresAt;
     }
 
-    const keyBinding = await signKeyBinding(actionWallet, {
-      keyId: wrappedSeed.keyId,
-      mode: newMode,
-      pkpId: newPkpId,
-      authorizedDecryptor: newAuthorizedDecryptor,
-      publicKey: publicKeyB64,
-      challenge: challenge ? bytesToHex(challenge) : null,
-    });
-
-    const response = {
-      ok: true,
-      v: PROTOCOL_VERSION,
-      alg: KEM_ALG,
-      keyId: wrappedSeed.keyId,
-      mode: newMode,
-      pkpId: newPkpId,
-      authorizedDecryptor: newAuthorizedDecryptor,
-      publicKey: publicKeyB64,
-      keyBinding,
-      stored: Boolean(storeOrigin),
-    };
-    if (!storeOrigin) {
-      response.wrappedSeed = newWrappedSeed;
+    const wrappedSeed = validateWrappedSeedShape(rawWrappedSeed, oldPkpId);
+    if (storeOrigin && !prevWrappedSeedSha256) {
+      prevWrappedSeedSha256 = await sha256Hex(utf8(canonical(wrappedSeed)));
     }
-    return response;
-  } catch (_err) {
-    return { ok: false, error: "rewrap_failed" };
+    const newAuthorizedDecryptor =
+      params.newAuthorizedDecryptor === undefined
+        ? wrappedSeed.authorizedDecryptor
+        : normalizeOptionalDecryptor(params.newAuthorizedDecryptor);
+
+    if (wrappedSeed.mode === "split") {
+      if (params.externalSecret == null) {
+        return { ok: false, error: "external_secret_required" };
+      }
+      oldExternalSecret = parseHexBytes(params.externalSecret, 32, "externalSecret");
+    } else if (params.externalSecret != null) {
+      return { ok: false, error: "unexpected_external_secret_for_pkp_only_mode" };
+    }
+
+    newExternalSecret =
+      params.newExternalSecret == null
+        ? null
+        : parseHexBytes(params.newExternalSecret, 32, "newExternalSecret");
+    const newMode = newExternalSecret ? "split" : "pkp-only";
+
+    // Prevent stripping or altering authorizedDecryptor without the current decryptor's signature.
+    const requiredDecryptor = resolveRequiredDecryptor(wrappedSeed.authorizedDecryptor);
+    if (requiredDecryptor) {
+      const authOk = await verifyRewrapAuth({
+        expectedSigner: requiredDecryptor,
+        keyId: wrappedSeed.keyId,
+        oldPkpId,
+        newPkpId,
+        newMode,
+        newAuthorizedDecryptor,
+        auth: params.auth,
+      });
+      if (!authOk) {
+        return { ok: false, error: "access_denied" };
+      }
+    }
+
+    try {
+      oldPkpBytes = await fetchPkpBytes(oldPkpId);
+      const macOk = await verifyPkpMac(oldPkpBytes, wrappedSeed);
+      if (!macOk) {
+        return { ok: false, error: "rewrap_failed" };
+      }
+      seed = await unwrapSeed({
+        wrappedSeed,
+        pkpBytes: oldPkpBytes,
+        externalSecret: oldExternalSecret,
+      });
+
+      newPkpBytes = newPkpId === oldPkpId ? oldPkpBytes : await fetchPkpBytes(newPkpId);
+      const { publicKey } = ml_kem768_x25519.keygen(seed);
+      const publicKeyB64 = bytesToBase64(publicKey);
+
+      const newWrappedSeed = await wrapSeed({
+        seed,
+        pkpBytes: newPkpBytes,
+        externalSecret: newExternalSecret,
+        mode: newMode,
+        wrapSource: WRAP_SOURCE,
+        pkpId: newPkpId,
+        keyId: wrappedSeed.keyId,
+        authorizedDecryptor: newAuthorizedDecryptor,
+      });
+
+      if (!actionWallet) {
+        actionWallet = new ethers.Wallet(await Lit.Actions.getLitActionPrivateKey());
+      }
+
+      if (storeOrigin) {
+        await storeUpdateWrappedSeed({
+          storeOrigin,
+          updateGrant: params.updateGrant.trim(),
+          actionWallet,
+          keyId: wrappedSeed.keyId,
+          pkpId: newPkpId,
+          mode: newMode,
+          wrapSource: WRAP_SOURCE,
+          prevWrappedSeedSha256,
+          wrappedSeed: newWrappedSeed,
+        });
+      }
+
+      const keyBinding = await signKeyBinding(actionWallet, {
+        keyId: wrappedSeed.keyId,
+        mode: newMode,
+        wrapSource: WRAP_SOURCE,
+        pkpId: newPkpId,
+        authorizedDecryptor: newAuthorizedDecryptor,
+        lockAllowlist,
+        lockOwnerDelete,
+        keyExpiresAt,
+        publicKey: publicKeyB64,
+        challenge: challenge ? bytesToHex(challenge) : null,
+      });
+
+      const response = {
+        ok: true,
+        v: PROTOCOL_VERSION,
+        alg: KEM_ALG,
+        keyId: wrappedSeed.keyId,
+        mode: newMode,
+        wrapSource: WRAP_SOURCE,
+        pkpId: newPkpId,
+        authorizedDecryptor: newAuthorizedDecryptor,
+        lockAllowlist,
+        lockOwnerDelete,
+        keyExpiresAt,
+        publicKey: publicKeyB64,
+        keyBinding,
+        stored: Boolean(storeOrigin),
+      };
+      if (!storeOrigin || params.returnWrappedSeed === true) {
+        response.wrappedSeed = newWrappedSeed;
+      }
+      return response;
+    } catch (_err) {
+      return { ok: false, error: "rewrap_failed" };
+    }
   } finally {
     if (newPkpBytes && newPkpBytes !== oldPkpBytes) zeroBytes(newPkpBytes);
     zeroBytes(oldPkpBytes);
@@ -509,44 +602,175 @@ async function handleRewrap(params) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. DELETE — Permanently destroy stored wrappedSeed (PQ forward secrecy)
+// 4. DELETE — Permanently destroy stored wrappedSeed
 // ---------------------------------------------------------------------------
 // js_params:
-//   op         "delete"
-//   storeUrl   Base URL of lit-payments `/pq/v1` store
-//   keyId      32-hex key identifier to permanently erase
-//   pkpId      (optional) Vault PKP address; validated if provided
-//   auth       Required if the stored key has authorizedDecryptor set:
-//                { expiresAt, signature } over `lit-pq/delete-auth/v1`
+//   op           "delete"
+//   storeUrl     Origin in ALLOWED_STORE_ORIGINS
+//   fetchGrant   Single-use `op: "fetch"` grant
+//   deleteGrant  Single-use `op: "delete"` grant
+//   fetchSecret  (optional) 32-byte hex non-EC secret if key requires one
+//   keyId        32-hex key identifier to permanently erase
+//   pkpId        Vault PKP address (verified via Chipotle on-chain PKP group + pkpMac)
+//   auth         Required if the stored key has authorizedDecryptor set:
+//                  { expiresAt, signature } over `lit-pq/delete-auth/v1`
 async function handleDelete(params) {
-  const storeOrigin = resolveStoreOrigin(params.storeUrl);
-  if (!storeOrigin) {
-    return { ok: false, error: "store_url_required" };
-  }
-  const keyId = requireKeyId(params.keyId);
-  const actionWallet = new ethers.Wallet(await Lit.Actions.getLitActionPrivateKey());
+  let pkpBytes = null;
+  try {
+    const storeOrigin = resolveStoreOrigin(params.storeUrl);
+    if (!storeOrigin) {
+      return { ok: false, error: "store_url_required" };
+    }
+    if (typeof params.fetchGrant !== "string" || !params.fetchGrant.trim()) {
+      return { ok: false, error: "fetch_grant_required" };
+    }
+    if (typeof params.deleteGrant !== "string" || !params.deleteGrant.trim()) {
+      return { ok: false, error: "delete_grant_required" };
+    }
+    const keyId = requireKeyId(params.keyId);
+    const actionWallet = new ethers.Wallet(await Lit.Actions.getLitActionPrivateKey());
 
-  // Fetch the envelope first so we honor any `authorizedDecryptor` bound in its metadata.
-  const rawWrappedSeed = await storeFetchWrappedSeed({ storeOrigin, actionWallet, keyId });
-  const expectedPkp = params.pkpId
-    ? normalizeAddress(params.pkpId, "pkpId")
-    : normalizeAddress(rawWrappedSeed.pkpId, "wrappedSeed.pkpId");
-  const wrappedSeed = validateWrappedSeedShape(rawWrappedSeed, expectedPkp);
-
-  const requiredDecryptor = resolveRequiredDecryptor(wrappedSeed.authorizedDecryptor);
-  if (requiredDecryptor) {
-    const authOk = await verifyDeleteAuth({
-      expectedSigner: requiredDecryptor,
+    // Fetch envelope first so we honor both `authorizedDecryptor` and `pkpMac`.
+    const fetched = await storeFetchWrappedSeed({
+      storeOrigin,
+      fetchGrant: params.fetchGrant.trim(),
+      fetchSecret: params.fetchSecret ?? null,
+      actionWallet,
       keyId,
-      auth: params.auth,
     });
-    if (!authOk) {
+    const expectedPkp = params.pkpId
+      ? normalizeAddress(params.pkpId, "pkpId")
+      : normalizeAddress(fetched.wrappedSeed.pkpId, "wrappedSeed.pkpId");
+    const wrappedSeed = validateWrappedSeedShape(fetched.wrappedSeed, expectedPkp);
+
+    const requiredDecryptor = resolveRequiredDecryptor(wrappedSeed.authorizedDecryptor);
+    if (requiredDecryptor) {
+      const authOk = await verifyDeleteAuth({
+        expectedSigner: requiredDecryptor,
+        keyId,
+        auth: params.auth,
+      });
+      if (!authOk) {
+        return { ok: false, error: "access_denied" };
+      }
+    }
+
+    // Prove this caller's Lit account is authorized to use the Vault PKP inside
+    // Chipotle AND that the PKP authenticates `wrappedSeed.pkpMac` before deleting.
+    try {
+      pkpBytes = await fetchPkpBytes(wrappedSeed.pkpId);
+      const macOk = await verifyPkpMac(pkpBytes, wrappedSeed);
+      if (!macOk) {
+        return { ok: false, error: "access_denied" };
+      }
+    } catch (_err) {
       return { ok: false, error: "access_denied" };
     }
-  }
 
-  await storeDeleteWrappedSeed({ storeOrigin, actionWallet, keyId });
-  return { ok: true, deleted: true, keyId };
+    await storeDeleteWrappedSeed({
+      storeOrigin,
+      deleteGrant: params.deleteGrant.trim(),
+      actionWallet,
+      keyId,
+    });
+    return { ok: true, deleted: true, keyId };
+  } finally {
+    zeroBytes(pkpBytes);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. ROTATE_ACTIONS — Action-signed successor allowlist path for locked keys
+// ---------------------------------------------------------------------------
+// js_params:
+//   op                      "rotate_actions"
+//   storeUrl                Origin in ALLOWED_STORE_ORIGINS
+//   fetchGrant              Single-use `op: "fetch"` grant
+//   rotateGrant             Single-use `op: "rotate_actions"` grant
+//   fetchSecret             (optional) 32-byte hex non-EC secret if key requires one
+//   keyId                   32-hex key identifier
+//   pkpId                   Vault PKP address
+//   allowedActionAddresses  Non-empty array of successor action EVM addresses (1..16)
+//   auth                    Required if stored key has authorizedDecryptor set:
+//                             { expiresAt, signature } over `lit-pq/rotate-actions-auth/v1`
+async function handleRotateActions(params) {
+  let pkpBytes = null;
+  try {
+    const storeOrigin = resolveStoreOrigin(params.storeUrl);
+    if (!storeOrigin) {
+      return { ok: false, error: "store_url_required" };
+    }
+    if (typeof params.fetchGrant !== "string" || !params.fetchGrant.trim()) {
+      return { ok: false, error: "fetch_grant_required" };
+    }
+    if (typeof params.rotateGrant !== "string" || !params.rotateGrant.trim()) {
+      return { ok: false, error: "rotate_grant_required" };
+    }
+    if (
+      !Array.isArray(params.allowedActionAddresses) ||
+      params.allowedActionAddresses.length === 0 ||
+      params.allowedActionAddresses.length > 16
+    ) {
+      return { ok: false, error: "invalid_allowed_actions" };
+    }
+    const normalizedActions = [];
+    for (const raw of params.allowedActionAddresses) {
+      const addr = normalizeAddress(raw, "allowedActionAddresses[]");
+      if (!normalizedActions.includes(addr)) normalizedActions.push(addr);
+    }
+
+    const keyId = requireKeyId(params.keyId);
+    const actionWallet = new ethers.Wallet(await Lit.Actions.getLitActionPrivateKey());
+    const fetched = await storeFetchWrappedSeed({
+      storeOrigin,
+      fetchGrant: params.fetchGrant.trim(),
+      fetchSecret: params.fetchSecret ?? null,
+      actionWallet,
+      keyId,
+    });
+    const expectedPkp = params.pkpId
+      ? normalizeAddress(params.pkpId, "pkpId")
+      : normalizeAddress(fetched.wrappedSeed.pkpId, "wrappedSeed.pkpId");
+    const wrappedSeed = validateWrappedSeedShape(fetched.wrappedSeed, expectedPkp);
+
+    const requiredDecryptor = resolveRequiredDecryptor(wrappedSeed.authorizedDecryptor);
+    if (requiredDecryptor) {
+      const authOk = await verifyRotateActionsAuth({
+        expectedSigner: requiredDecryptor,
+        keyId,
+        allowedActionAddresses: normalizedActions,
+        auth: params.auth,
+      });
+      if (!authOk) {
+        return { ok: false, error: "access_denied" };
+      }
+    }
+
+    try {
+      pkpBytes = await fetchPkpBytes(wrappedSeed.pkpId);
+      const macOk = await verifyPkpMac(pkpBytes, wrappedSeed);
+      if (!macOk) {
+        return { ok: false, error: "access_denied" };
+      }
+    } catch (_err) {
+      return { ok: false, error: "access_denied" };
+    }
+
+    await storeRotateActions({
+      storeOrigin,
+      rotateGrant: params.rotateGrant.trim(),
+      actionWallet,
+      keyId,
+      allowedActionAddresses: normalizedActions,
+    });
+    return {
+      ok: true,
+      keyId,
+      allowedActionAddresses: normalizedActions,
+    };
+  } finally {
+    zeroBytes(pkpBytes);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -554,59 +778,76 @@ async function handleDelete(params) {
 // ---------------------------------------------------------------------------
 
 function resolveStoreOrigin(rawUrl) {
-  const effective = PINNED_STORE_ORIGIN || (typeof rawUrl === "string" ? rawUrl.trim() : "");
-  if (!effective) return null;
-
-  const parsed = new URL(effective);
-  const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
-  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback && !PINNED_STORE_ORIGIN)) {
-    throw new Error("storeUrl must use https://");
+  if (rawUrl == null || rawUrl === "") return null;
+  if (typeof rawUrl !== "string") {
+    throw new Error("storeUrl must be a string");
   }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  const parsed = new URL(trimmed);
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new Error("storeUrl must be a plain origin with no credentials, query, or fragment");
   }
+  if (parsed.pathname !== "" && parsed.pathname !== "/") {
+    throw new Error("storeUrl must not include a path component");
+  }
   const origin = parsed.origin;
-  if (PINNED_STORE_ORIGIN && origin !== new URL(PINNED_STORE_ORIGIN).origin) {
-    throw new Error("storeUrl does not match PINNED_STORE_ORIGIN");
+  if (!ALLOWED_STORE_ORIGINS.includes(origin)) {
+    throw new Error(`storeUrl origin ${origin} is not in CID-pinned ALLOWED_STORE_ORIGINS`);
   }
   return origin;
 }
 
-function extractGrantId(uploadGrant) {
-  const dot = uploadGrant.indexOf(".");
-  if (dot <= 0) throw new Error("malformed uploadGrant");
-  const payloadB64Url = uploadGrant.slice(0, dot);
+function extractGrantId(grantToken) {
+  const dot = grantToken.indexOf(".");
+  if (dot <= 0) throw new Error("malformed store grant");
+  const payloadB64Url = grantToken.slice(0, dot);
   const payloadB64 = payloadB64Url.replace(/-/g, "+").replace(/_/g, "/");
   const padded = payloadB64 + "=".repeat((4 - (payloadB64.length % 4)) % 4);
   const claims = JSON.parse(new TextDecoder().decode(base64ToBytes(padded)));
   if (typeof claims?.grant_id !== "string" || !claims.grant_id) {
-    throw new Error("uploadGrant missing grant_id");
+    throw new Error("store grant missing grant_id");
   }
   return claims.grant_id;
 }
 
 async function storePutWrappedSeed({
   storeOrigin,
-  uploadGrant,
+  storeGrant,
   actionWallet,
   keyId,
   pkpId,
   alg,
   mode,
+  wrapSource,
   publicKey,
   wrappedSeed,
+  fetchSecretSha256,
+  lockAllowlist,
+  lockOwnerDelete,
+  keyExpiresAt,
 }) {
-  const grantId = extractGrantId(uploadGrant);
+  const grantId = extractGrantId(storeGrant);
   const expiresAt = Math.floor(Date.now() / 1000) + STORE_SIG_TTL_SECONDS;
+  const publicKeySha256 = await sha256Hex(utf8(publicKey));
   const wrappedSeedSha256 = await sha256Hex(utf8(canonical(wrappedSeed)));
   const authPayload = {
     v: PROTOCOL_VERSION,
     domain: "lit-pq-store/put/v1",
+    aud: storeOrigin,
     grantId,
     keyId,
     pkpId,
+    alg,
     mode,
+    wrapSource,
+    publicKeySha256,
     wrappedSeedSha256,
+    fetchSecretSha256: fetchSecretSha256 ?? null,
+    lockAllowlist,
+    lockOwnerDelete,
+    keyExpiresAt: keyExpiresAt ?? null,
     expiresAt,
   };
   const signature = await actionWallet.signMessage(canonical(authPayload));
@@ -614,14 +855,19 @@ async function storePutWrappedSeed({
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      upload_grant: uploadGrant,
+      grant: storeGrant,
       key_id: keyId,
       pkp_id: pkpId,
       alg,
       mode,
+      wrap_source: wrapSource,
       public_key: publicKey,
       wrapped_seed: wrappedSeed,
-      auth: { expires_at: expiresAt, signature },
+      fetch_secret_sha256: fetchSecretSha256 ?? null,
+      lock_allowlist: lockAllowlist,
+      lock_owner_delete: lockOwnerDelete,
+      expires_at: keyExpiresAt ?? null,
+      auth: { alg: AUTH_ALG, expires_at: expiresAt, signature },
     }),
     redirect: "error",
     signal: AbortSignal.timeout(STORE_FETCH_TIMEOUT_MS),
@@ -632,23 +878,35 @@ async function storePutWrappedSeed({
   }
 }
 
-async function storeFetchWrappedSeed({ storeOrigin, actionWallet, keyId }) {
-  const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+async function storeFetchWrappedSeed({
+  storeOrigin,
+  fetchGrant,
+  fetchSecret,
+  actionWallet,
+  keyId,
+}) {
+  const grantId = extractGrantId(fetchGrant);
   const expiresAt = Math.floor(Date.now() / 1000) + STORE_SIG_TTL_SECONDS;
   const authPayload = {
     v: PROTOCOL_VERSION,
     domain: "lit-pq-store/fetch/v1",
+    aud: storeOrigin,
+    grantId,
     keyId,
-    nonce,
     expiresAt,
   };
   const signature = await actionWallet.signMessage(canonical(authPayload));
+  const payload = {
+    grant: fetchGrant,
+    auth: { alg: AUTH_ALG, expires_at: expiresAt, signature },
+  };
+  if (fetchSecret != null && fetchSecret !== "") {
+    payload.fetch_secret = fetchSecret;
+  }
   const res = await fetch(`${storeOrigin}/pq/v1/keys/${keyId}/fetch`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      auth: { nonce, expires_at: expiresAt, signature },
-    }),
+    body: JSON.stringify(payload),
     redirect: "error",
     signal: AbortSignal.timeout(STORE_FETCH_TIMEOUT_MS),
   });
@@ -656,28 +914,40 @@ async function storeFetchWrappedSeed({ storeOrigin, actionWallet, keyId }) {
   if (!res.ok || !body?.ok || !body.wrapped_seed) {
     throw new Error(`pq_store fetch failed (${res.status}): ${body?.error || "unknown"}`);
   }
-  return body.wrapped_seed;
+  return {
+    wrappedSeed: body.wrapped_seed,
+    wrappedSeedSha256: body.wrapped_seed_sha256 || null,
+    lockAllowlist: Boolean(body.lock_allowlist),
+    lockOwnerDelete: Boolean(body.lock_owner_delete),
+    expiresAt: body.expires_at ?? null,
+  };
 }
 
 async function storeUpdateWrappedSeed({
   storeOrigin,
+  updateGrant,
   actionWallet,
   keyId,
   pkpId,
   mode,
+  wrapSource,
+  prevWrappedSeedSha256,
   wrappedSeed,
 }) {
-  const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  const grantId = extractGrantId(updateGrant);
   const expiresAt = Math.floor(Date.now() / 1000) + STORE_SIG_TTL_SECONDS;
   const wrappedSeedSha256 = await sha256Hex(utf8(canonical(wrappedSeed)));
   const authPayload = {
     v: PROTOCOL_VERSION,
     domain: "lit-pq-store/update/v1",
+    aud: storeOrigin,
+    grantId,
     keyId,
     pkpId,
     mode,
+    wrapSource,
+    prevWrappedSeedSha256,
     wrappedSeedSha256,
-    nonce,
     expiresAt,
   };
   const signature = await actionWallet.signMessage(canonical(authPayload));
@@ -685,10 +955,13 @@ async function storeUpdateWrappedSeed({
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
+      grant: updateGrant,
       pkp_id: pkpId,
       mode,
+      wrap_source: wrapSource,
+      prev_wrapped_seed_sha256: prevWrappedSeedSha256,
       wrapped_seed: wrappedSeed,
-      auth: { nonce, expires_at: expiresAt, signature },
+      auth: { alg: AUTH_ALG, expires_at: expiresAt, signature },
     }),
     redirect: "error",
     signal: AbortSignal.timeout(STORE_FETCH_TIMEOUT_MS),
@@ -699,14 +972,15 @@ async function storeUpdateWrappedSeed({
   }
 }
 
-async function storeDeleteWrappedSeed({ storeOrigin, actionWallet, keyId }) {
-  const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+async function storeDeleteWrappedSeed({ storeOrigin, deleteGrant, actionWallet, keyId }) {
+  const grantId = extractGrantId(deleteGrant);
   const expiresAt = Math.floor(Date.now() / 1000) + STORE_SIG_TTL_SECONDS;
   const authPayload = {
     v: PROTOCOL_VERSION,
     domain: "lit-pq-store/delete/v1",
+    aud: storeOrigin,
+    grantId,
     keyId,
-    nonce,
     expiresAt,
   };
   const signature = await actionWallet.signMessage(canonical(authPayload));
@@ -714,7 +988,8 @@ async function storeDeleteWrappedSeed({ storeOrigin, actionWallet, keyId }) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      auth: { nonce, expires_at: expiresAt, signature },
+      grant: deleteGrant,
+      auth: { alg: AUTH_ALG, expires_at: expiresAt, signature },
     }),
     redirect: "error",
     signal: AbortSignal.timeout(STORE_FETCH_TIMEOUT_MS),
@@ -725,16 +1000,80 @@ async function storeDeleteWrappedSeed({ storeOrigin, actionWallet, keyId }) {
   }
 }
 
+async function storeRotateActions({
+  storeOrigin,
+  rotateGrant,
+  actionWallet,
+  keyId,
+  allowedActionAddresses,
+}) {
+  const grantId = extractGrantId(rotateGrant);
+  const expiresAt = Math.floor(Date.now() / 1000) + STORE_SIG_TTL_SECONDS;
+  const authPayload = {
+    v: PROTOCOL_VERSION,
+    domain: "lit-pq-store/rotate-actions/v1",
+    aud: storeOrigin,
+    grantId,
+    keyId,
+    allowedActionAddresses,
+    expiresAt,
+  };
+  const signature = await actionWallet.signMessage(canonical(authPayload));
+  const res = await fetch(`${storeOrigin}/pq/v1/keys/${keyId}/actions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      grant: rotateGrant,
+      allowed_action_addresses: allowedActionAddresses,
+      auth: { alg: AUTH_ALG, expires_at: expiresAt, signature },
+    }),
+    redirect: "error",
+    signal: AbortSignal.timeout(STORE_FETCH_TIMEOUT_MS),
+  });
+  const body = await res.json();
+  if (!res.ok || !body?.ok) {
+    throw new Error(`pq_store rotate_actions failed (${res.status}): ${body?.error || "unknown"}`);
+  }
+}
+
 // ---------------------------------------------------------------------------
-// Key-Wrapping & KEM-DEM Helpers (WebCrypto HKDF-SHA256 + AES-256-GCM)
+// Key-Wrapping, PKP Possession MAC & KEM-DEM Helpers (WebCrypto)
 // ---------------------------------------------------------------------------
 
-async function deriveWrapKey(pkpBytes, externalSecret, { mode, pkpId, keyId }) {
+async function computePkpMac(pkpBytes, { keyId, pkpId }) {
+  const baseKey = await crypto.subtle.importKey("raw", pkpBytes, "HKDF", false, ["deriveKey"]);
+  const macKey = await crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: utf8("lit-pq/pkp-mac-salt/v1"),
+      info: utf8(`lit-pq/pkp-mac/v1|${pkpId}|${keyId}`),
+    },
+    baseKey,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
+    false,
+    ["sign"]
+  );
+  const tag = new Uint8Array(
+    await crypto.subtle.sign("HMAC", macKey, utf8(`lit-pq/pkp-mac-msg/v1|${keyId}`))
+  );
+  return bytesToHex(tag);
+}
+
+async function verifyPkpMac(pkpBytes, wrappedSeed) {
+  const expected = await computePkpMac(pkpBytes, {
+    keyId: wrappedSeed.keyId,
+    pkpId: wrappedSeed.pkpId,
+  });
+  return constantTimeEqualStr(expected, wrappedSeed.pkpMac);
+}
+
+async function deriveWrapKey(pkpBytes, externalSecret, { mode, wrapSource, pkpId, keyId }) {
   const ikm = mode === "split" ? concatBytes(pkpBytes, externalSecret) : pkpBytes;
   try {
     const baseKey = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
     const salt = utf8(`lit-pq/wrap/v1/${mode}`);
-    const info = utf8(`wrap-aes256gcm|${pkpId}|${keyId}|${KEM_ALG}`);
+    const info = utf8(`wrap-aes256gcm|${wrapSource}|${pkpId}|${keyId}|${KEM_ALG}`);
     return await crypto.subtle.deriveKey(
       { name: "HKDF", hash: "SHA-256", salt, info },
       baseKey,
@@ -747,24 +1086,41 @@ async function deriveWrapKey(pkpBytes, externalSecret, { mode, pkpId, keyId }) {
   }
 }
 
-function buildWrapAad({ mode, pkpId, keyId, authorizedDecryptor }) {
+function buildWrapAad({ mode, wrapSource, pkpId, keyId, authorizedDecryptor, pkpMac }) {
   return utf8(
     canonical({
       v: PROTOCOL_VERSION,
       domain: "lit-pq/wrapped-seed/v1",
       alg: KEM_ALG,
       mode,
+      wrapSource,
       pkpId,
       keyId,
       authorizedDecryptor: authorizedDecryptor || null,
+      pkpMac,
     })
   );
 }
 
-async function wrapSeed({ seed, pkpBytes, externalSecret, mode, pkpId, keyId, authorizedDecryptor }) {
-  const wrapKey = await deriveWrapKey(pkpBytes, externalSecret, { mode, pkpId, keyId });
+async function wrapSeed({
+  seed,
+  pkpBytes,
+  externalSecret,
+  mode,
+  wrapSource,
+  pkpId,
+  keyId,
+  authorizedDecryptor,
+}) {
+  const pkpMac = await computePkpMac(pkpBytes, { keyId, pkpId });
+  const wrapKey = await deriveWrapKey(pkpBytes, externalSecret, {
+    mode,
+    wrapSource,
+    pkpId,
+    keyId,
+  });
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const aad = buildWrapAad({ mode, pkpId, keyId, authorizedDecryptor });
+  const aad = buildWrapAad({ mode, wrapSource, pkpId, keyId, authorizedDecryptor, pkpMac });
   const ct = new Uint8Array(
     await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, wrapKey, seed)
   );
@@ -772,9 +1128,11 @@ async function wrapSeed({ seed, pkpBytes, externalSecret, mode, pkpId, keyId, au
     v: PROTOCOL_VERSION,
     alg: KEM_ALG,
     mode,
+    wrapSource,
     pkpId,
     keyId,
     authorizedDecryptor: authorizedDecryptor || null,
+    pkpMac,
     iv: bytesToBase64(iv),
     ct: bytesToBase64(ct),
   };
@@ -783,6 +1141,7 @@ async function wrapSeed({ seed, pkpBytes, externalSecret, mode, pkpId, keyId, au
 async function unwrapSeed({ wrappedSeed, pkpBytes, externalSecret }) {
   const wrapKey = await deriveWrapKey(pkpBytes, externalSecret, {
     mode: wrappedSeed.mode,
+    wrapSource: wrappedSeed.wrapSource,
     pkpId: wrappedSeed.pkpId,
     keyId: wrappedSeed.keyId,
   });
@@ -791,9 +1150,11 @@ async function unwrapSeed({ wrappedSeed, pkpBytes, externalSecret }) {
   const ct = base64ToBytes(wrappedSeed.ct);
   const aad = buildWrapAad({
     mode: wrappedSeed.mode,
+    wrapSource: wrappedSeed.wrapSource,
     pkpId: wrappedSeed.pkpId,
     keyId: wrappedSeed.keyId,
     authorizedDecryptor: wrappedSeed.authorizedDecryptor,
+    pkpMac: wrappedSeed.pkpMac,
   });
   const plain = new Uint8Array(
     await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, wrapKey, ct)
@@ -858,7 +1219,18 @@ async function pqEncryptBytes(publicKeyBytes, plaintextBytes, { keyId = null, co
 
 async function signKeyBinding(
   actionWallet,
-  { keyId, mode, pkpId, authorizedDecryptor, publicKey, challenge }
+  {
+    keyId,
+    mode,
+    wrapSource,
+    pkpId,
+    authorizedDecryptor,
+    lockAllowlist,
+    lockOwnerDelete,
+    keyExpiresAt,
+    publicKey,
+    challenge,
+  }
 ) {
   const payload = {
     v: PROTOCOL_VERSION,
@@ -866,8 +1238,12 @@ async function signKeyBinding(
     alg: KEM_ALG,
     keyId,
     mode,
+    wrapSource,
     pkpId,
     authorizedDecryptor: authorizedDecryptor || null,
+    lockAllowlist: Boolean(lockAllowlist),
+    lockOwnerDelete: Boolean(lockOwnerDelete),
+    keyExpiresAt: keyExpiresAt ?? null,
     publicKey,
     challenge: challenge || null,
   };
@@ -952,6 +1328,20 @@ async function verifyDeleteAuth({ expectedSigner, keyId, auth }) {
   return verifyEip191(canonical(payload), auth.signature, expectedSigner);
 }
 
+async function verifyRotateActionsAuth({ expectedSigner, keyId, allowedActionAddresses, auth }) {
+  if (!auth || typeof auth !== "object" || typeof auth.signature !== "string") return false;
+  if (!checkExpiryWindow(auth.expiresAt)) return false;
+
+  const payload = {
+    v: PROTOCOL_VERSION,
+    domain: "lit-pq/rotate-actions-auth/v1",
+    keyId,
+    allowedActionAddresses,
+    expiresAt: auth.expiresAt,
+  };
+  return verifyEip191(canonical(payload), auth.signature, expectedSigner);
+}
+
 function checkExpiryWindow(expiresAt) {
   if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt)) return false;
   const now = Math.floor(Date.now() / 1000);
@@ -979,17 +1369,30 @@ async function fetchPkpBytes(pkpId) {
 }
 
 function requireKeyId(value) {
-  if (typeof value !== "string" || !/^[0-9a-f]{32}$/.test(value)) {
-    throw new Error("keyId must be 32 lowercase hex characters");
+  return requireLowerHex(value, 16, "keyId");
+}
+
+function requireLowerHex(value, lenBytes, label) {
+  const re = new RegExp(`^[0-9a-f]{${lenBytes * 2}}$`);
+  if (typeof value !== "string" || !re.test(value)) {
+    throw new Error(`${label} must be ${lenBytes * 2} lowercase hex characters`);
+  }
+  return value;
+}
+
+function requireSafeInteger(value, label) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new Error(`${label} must be a safe integer`);
   }
   return value;
 }
 
 function normalizeAddress(value, label) {
-  if (typeof value !== "string" || !ethers.utils.isAddress(value)) {
-    throw new Error(`${label} must be a valid EVM address`);
+  if (typeof value !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(value.trim())) {
+    throw new Error(`${label} must be a valid 0x-prefixed EVM address`);
   }
-  return value.toLowerCase();
+  // Canonicalize via getAddress (rejects ICAP/unprefixed forms and invalid checksums).
+  return ethers.utils.getAddress(value.trim()).toLowerCase();
 }
 
 function normalizeOptionalDecryptor(value) {
@@ -1005,11 +1408,15 @@ function validateWrappedSeedShape(ws, expectedPkpId) {
   if (ws.mode !== "pkp-only" && ws.mode !== "split") {
     throw new Error("invalid wrappedSeed mode");
   }
+  if (typeof ws.wrapSource !== "string" || !/^[a-z0-9][a-z0-9._/-]{0,63}$/.test(ws.wrapSource)) {
+    throw new Error("invalid wrappedSeed wrapSource");
+  }
   const wsPkp = normalizeAddress(ws.pkpId, "wrappedSeed.pkpId");
   if (wsPkp !== expectedPkpId) {
     throw new Error("wrappedSeed.pkpId does not match pkpId");
   }
   requireKeyId(ws.keyId);
+  const pkpMac = requireLowerHex(ws.pkpMac, 32, "wrappedSeed.pkpMac");
   if (typeof ws.iv !== "string" || typeof ws.ct !== "string") {
     throw new Error("invalid wrappedSeed iv/ct");
   }
@@ -1017,9 +1424,11 @@ function validateWrappedSeedShape(ws, expectedPkpId) {
     v: ws.v,
     alg: ws.alg,
     mode: ws.mode,
+    wrapSource: ws.wrapSource,
     pkpId: wsPkp,
     keyId: ws.keyId,
     authorizedDecryptor: normalizeOptionalDecryptor(ws.authorizedDecryptor),
+    pkpMac,
     iv: ws.iv,
     ct: ws.ct,
   };
@@ -1060,6 +1469,15 @@ function canonical(value) {
     return "{" + entries.map(([k, v]) => JSON.stringify(k) + ":" + canonical(v)).join(",") + "}";
   }
   throw new Error("value is not canonical JSON");
+}
+
+function constantTimeEqualStr(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 async function sha256Hex(bytes) {

@@ -225,6 +225,7 @@ impl Config {
                 }
             }
         }
+        let pq_store = PqStoreConfig::from_env(&public_base_url)?;
         Ok(Self {
             database_url: required("DATABASE_URL")?,
             magic_link_signing_key: parse_signing_key()?,
@@ -260,7 +261,7 @@ impl Config {
             cors_allowed_origins,
             gas_funder: parse_gas_funder_config()?,
             dashboard_auth,
-            pq_store: PqStoreConfig::from_env()?,
+            pq_store,
         })
     }
 }
