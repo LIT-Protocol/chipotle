@@ -66,35 +66,29 @@ impl<'a> From<&'a ExecutionRequest> for DebugExecutionRequest<'a> {
 
 impl std::fmt::Debug for DebugExecutionRequest<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const MAX_CODE_LEN: usize = 500;
+        const MAX_CODE_CHARS: usize = 500;
 
         let Self(req) = self;
 
-        let truncated_code = if req.code.len() > MAX_CODE_LEN {
-            &format!(
-                "{}... (truncated, {} bytes total)",
-                &req.code[..MAX_CODE_LEN],
-                req.code.len()
-            )
-        } else {
-            req.code.as_str()
-        };
-
-        // `js_params`, `auth_context`, and `http_headers` carry user-supplied
-        // secrets. Redact them by default so they never reach logs / the GCP
-        // export; operators opt in for local debugging via
-        // LIT_LOG_SENSITIVE_DATA (CPL-369). Redaction here does NOT depend on
-        // any client-controlled signal.
+        // `code`, `js_params`, `auth_context`, and `http_headers` carry
+        // user-supplied secrets (inline action source can embed credentials).
+        // Redact them by default so they never reach logs / the GCP export;
+        // operators opt in for local debugging via LIT_LOG_SENSITIVE_DATA
+        // (CPL-369). Redaction here does NOT depend on any client-controlled
+        // signal.
         const REDACTED: &str = "<redacted>";
         let log_sensitive = lit_observability::sensitive_logging_enabled();
 
         let mut s = f.debug_struct("ExecutionRequest");
-        s.field("code", &truncated_code);
+        s.field("code_len", &req.code.len());
         if log_sensitive {
-            s.field("js_params", &req.js_params)
+            let code: String = req.code.chars().take(MAX_CODE_CHARS).collect();
+            s.field("code", &code)
+                .field("js_params", &req.js_params)
                 .field("auth_context", &req.auth_context);
         } else {
-            s.field("js_params", &REDACTED)
+            s.field("code", &REDACTED)
+                .field("js_params", &REDACTED)
                 .field("auth_context", &REDACTED);
         }
         s.field("timeout", &req.timeout)
@@ -153,7 +147,7 @@ mod tests {
 
     /// By default (without the `LIT_LOG_SENSITIVE_DATA` opt-in), the Debug
     /// rendering used for logging must never expose user-supplied secrets in
-    /// `js_params`, `auth_context`, or `http_headers` (CPL-369). This asserts
+    /// `code`, `js_params`, `auth_context`, or `http_headers` (CPL-369). This asserts
     /// the redacted path.
     #[test]
     fn debug_redacts_user_secrets_by_default() {
@@ -170,7 +164,7 @@ mod tests {
         );
 
         let mut req = ExecutionRequest {
-            code: "console.log('hi')".to_string(),
+            code: "console.log('SECRET_IN_SOURCE')".to_string(),
             js_params: Some(b"SECRET_PARAM_VALUE".to_vec()),
             auth_context: Some(b"SECRET_AUTH_SIG".to_vec()),
             ..Default::default()
@@ -200,15 +194,20 @@ mod tests {
             "header name leaked: {rendered}"
         );
 
-        // Sensitive fields render as the redaction placeholder; non-sensitive
-        // fields (code) remain visible for debugging.
+        assert!(
+            !rendered.contains("SECRET_IN_SOURCE") && !rendered.contains("console.log"),
+            "action source leaked: {rendered}"
+        );
+
+        // Sensitive fields render as the redaction placeholder; only the
+        // source length stays visible for debugging.
         assert!(
             rendered.contains("<redacted>"),
             "expected redaction marker: {rendered}"
         );
         assert!(
-            rendered.contains("console.log"),
-            "code should stay visible: {rendered}"
+            rendered.contains("code_len: 31"),
+            "source length should stay visible: {rendered}"
         );
     }
 }

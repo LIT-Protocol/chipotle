@@ -54,31 +54,11 @@ pub async fn get_private_key(api_key: &str, pkp_id: &str) -> Result<String> {
 async fn refuse_account_admin_wallet(api_key: &str, pkp_id: &str) -> Result<()> {
     let requested = wallet_string_to_h160(pkp_id)
         .map_err(|e| anyhow::anyhow!("Unable to parse pkpId: {e:?}"))?;
-    let fetch = async {
-        let (admin, billing) = tokio::join!(
-            crate::accounts::get_account_wallet_address(api_key),
-            crate::accounts::get_billing_wallet_address(api_key),
-        );
-        let admin = admin
-            .map_err(|e| anyhow::anyhow!("Unable to resolve the account's admin wallet: {e}"))?;
-        let billing = billing
-            .map_err(|e| anyhow::anyhow!("Unable to resolve the account's billing wallet: {e}"))?;
-        let admin = wallet_string_to_h160(&admin)
-            .map_err(|e| anyhow::anyhow!("Unable to parse the account's admin wallet: {e:?}"))?;
-        let billing = wallet_string_to_h160(&billing)
-            .map_err(|e| anyhow::anyhow!("Unable to parse the account's billing wallet: {e:?}"))?;
-        Ok((admin, billing))
-    };
-    let (admin, billing) = if let Some(cache) = crate::accounts::blockchain_cache::get() {
-        cache
-            .protected_wallets(
-                crate::utils::parse_with_hash::usage_api_key_to_hash(api_key),
-                fetch,
-            )
-            .await?
-    } else {
-        fetch.await?
-    };
+    let (admin, billing) = crate::accounts::get_protected_wallets(api_key)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("Unable to resolve the account's admin or billing wallet: {e}")
+        })?;
     for wallet in [admin, billing] {
         if requested == wallet {
             anyhow::bail!(ADMIN_WALLET_EXPORT_REFUSED);

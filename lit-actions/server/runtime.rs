@@ -756,8 +756,10 @@ pub fn init_v8() {
 /// Pool path callers (see `worker_pool::WorkerPool`) instead call
 /// `build_worker_base` once at warm-time, then `inject_lit_namespace` +
 /// `execute_with_worker` per request against a pre-warmed `PreparedWorker`.
+// NOTE: no `err` — the error carries whatever the action threw, which may
+// include caller secrets. It goes back to the caller, not onto the span.
 #[allow(clippy::too_many_arguments)]
-#[instrument(skip_all, err)]
+#[instrument(skip_all)]
 pub(crate) async fn execute_js(
     code: String,
     js_params: Option<serde_json::Value>,
@@ -822,8 +824,10 @@ pub(crate) async fn execute_js(
 /// wiring, controller thread, near-heap callback, resource-usage polling,
 /// action code cache lookup, user code execution, termination select loop,
 /// and final `clear_task_request_context`.
+// NOTE: no `err` — the error carries whatever the action threw, which may
+// include caller secrets. It goes back to the caller, not onto the span.
 #[allow(clippy::too_many_arguments)]
-#[instrument(skip_all, err)]
+#[instrument(skip_all)]
 pub(crate) async fn execute_with_worker(
     prepared: PreparedWorker,
     shared: Arc<PoolSharedState>,

@@ -165,11 +165,105 @@ contract ViewsFacet {
         return account.billingWalletAddress;
     }
 
+    /// @notice Resolve any API key or admin-wallet alias hash to its owning master account hash.
+    /// @dev Returns 0 if the hash is unregistered or has been removed.
+    /// @param apiKeyHash Keccak256 hash of a master key, usage key, or admin-wallet alias.
+    /// @return The owning master account's apiKeyHash, or 0 if unregistered.
+    function resolveToMaster(uint256 apiKeyHash) public view returns (uint256) {
+        return AppStorage.getStorage().allApiKeyHashesToMaster[apiKeyHash];
+    }
+
+    /// @notice Return the account's admin and effective billing wallets along with its
+    ///         owning master account hash and the evaluated block number.
+    /// @dev Atomic single-call companion to `getAccountWalletAddress` and
+    ///      `getBillingWalletAddress`. `billingWallet` falls back to `adminWallet` for
+    ///      legacy accounts without a dedicated billing wallet. Reverts with
+    ///      `AccountDoesNotExist` for unknown or removed key hashes.
+    /// @param apiKeyHash Account, usage-key, or admin-wallet alias hash.
+    /// @return adminWallet The account's current admin wallet address.
+    /// @return billingWallet The account's effective billing wallet address.
+    /// @return masterAccountHash The owning master account hash.
+    /// @return blockNumber The block number at which the view was evaluated.
+    function getProtectedWalletsWithMeta(
+        uint256 apiKeyHash
+    )
+        public
+        view
+        returns (
+            address adminWallet,
+            address billingWallet,
+            uint256 masterAccountHash,
+            uint256 blockNumber
+        )
+    {
+        AppStorage.AccountConfigStorage storage s = AppStorage.getStorage();
+        masterAccountHash = s.allApiKeyHashesToMaster[apiKeyHash];
+        if (masterAccountHash == 0) {
+            revert AppStorage.AccountDoesNotExist(apiKeyHash);
+        }
+        AppStorage.Account storage account = s.accounts[masterAccountHash];
+        adminWallet = account.adminWalletAddress;
+        billingWallet = account.billingWalletAddress == address(0)
+            ? adminWallet
+            : account.billingWalletAddress;
+        blockNumber = block.number;
+    }
+
+    /// @notice Return a wallet's derivation path for the account owning `apiKeyHash`.
+    /// @dev Enforces global first-owner and path-aliasing bindings; reverts with
+    ///      `AccountDoesNotExist` for unknown or removed key hashes.
+    /// @param apiKeyHash Account, usage-key, or admin-wallet alias hash.
+    /// @param walletAddress Registered PKP wallet address.
+    /// @return The registered derivation path, or 0 if not registered.
     function getWalletDerivation(
         uint256 apiKeyHash,
         address walletAddress
     ) public view returns (uint256) {
-        AppStorage.Account storage account = getReadOnlyAccount(apiKeyHash);
+        AppStorage.AccountConfigStorage storage s = AppStorage.getStorage();
+        uint256 resolvedMaster = s.allApiKeyHashesToMaster[apiKeyHash];
+        if (resolvedMaster == 0) {
+            revert AppStorage.AccountDoesNotExist(apiKeyHash);
+        }
+        return _getWalletDerivation(s, resolvedMaster, walletAddress);
+    }
+
+    /// @notice Return a wallet's derivation path along with the resolved master account
+    ///         hash and evaluated block number.
+    /// @dev Applies the exact same global first-owner and path-aliasing checks as
+    ///      `getWalletDerivation`. Reverts with `AccountDoesNotExist` for unknown or
+    ///      removed key hashes.
+    /// @param apiKeyHash Account, usage-key, or admin-wallet alias hash.
+    /// @param walletAddress Registered PKP wallet address.
+    /// @return derivation The registered derivation path, or 0 if not registered.
+    /// @return masterAccountHash The owning master account hash.
+    /// @return blockNumber The block number at which the view was evaluated.
+    function getWalletDerivationWithMeta(
+        uint256 apiKeyHash,
+        address walletAddress
+    )
+        public
+        view
+        returns (
+            uint256 derivation,
+            uint256 masterAccountHash,
+            uint256 blockNumber
+        )
+    {
+        AppStorage.AccountConfigStorage storage s = AppStorage.getStorage();
+        masterAccountHash = s.allApiKeyHashesToMaster[apiKeyHash];
+        if (masterAccountHash == 0) {
+            revert AppStorage.AccountDoesNotExist(apiKeyHash);
+        }
+        derivation = _getWalletDerivation(s, masterAccountHash, walletAddress);
+        blockNumber = block.number;
+    }
+
+    function _getWalletDerivation(
+        AppStorage.AccountConfigStorage storage s,
+        uint256 resolvedMaster,
+        address walletAddress
+    ) internal view returns (uint256) {
+        AppStorage.Account storage account = s.accounts[resolvedMaster];
         uint256 derivation = account.pkpData[walletAddress].id;
         if (derivation == 0) {
             return 0;
@@ -188,8 +282,6 @@ contract ViewsFacet {
         // pre-migration fall-through that used to live here was a fail-open
         // branch; a deployment that never ran the backfill must redeploy
         // rather than rely on it.
-        AppStorage.AccountConfigStorage storage s = AppStorage.getStorage();
-        uint256 resolvedMaster = s.allApiKeyHashesToMaster[apiKeyHash];
         uint256 owner = s.pkpIdToOwnerMaster[walletAddress];
         if (owner != resolvedMaster) {
             revert AppStorage.InvalidRequest("PKP owned by another account");
@@ -589,7 +681,51 @@ contract ViewsFacet {
         AppStorage.UsageApiKey storage usageApiKey = account.usageApiKeys[
             apiKeyHash
         ];
+        return _canExecuteAction(account, usageApiKey, cidHash);
+    }
 
+    /// @notice Atomic action-execution check returning the decision together with the
+    ///         owning master account hash, calling key expiration, and evaluated block number.
+    /// @dev Allows callers to bind cache invalidation to the master account and reject
+    ///      lagging RPC reads in a single `eth_call` without `listApiKeys` pagination.
+    /// @param apiKeyHash Calling API key hash (master or usage).
+    /// @param cidHash Keccak256 hash of the Lit Action IPFS CID.
+    /// @return allowed Whether `apiKeyHash` may execute `cidHash`.
+    /// @return masterAccountHash The owning master account hash.
+    /// @return expiration The calling usage key's Unix expiration timestamp (0 if never expires).
+    /// @return blockNumber The block number at which the view was evaluated.
+    function canExecuteActionWithMeta(
+        uint256 apiKeyHash,
+        uint256 cidHash
+    )
+        public
+        view
+        returns (
+            bool allowed,
+            uint256 masterAccountHash,
+            uint256 expiration,
+            uint256 blockNumber
+        )
+    {
+        AppStorage.AccountConfigStorage storage s = AppStorage.getStorage();
+        masterAccountHash = s.allApiKeyHashesToMaster[apiKeyHash];
+        if (masterAccountHash == 0) {
+            revert AppStorage.AccountDoesNotExist(apiKeyHash);
+        }
+        AppStorage.Account storage account = s.accounts[masterAccountHash];
+        AppStorage.UsageApiKey storage usageApiKey = account.usageApiKeys[
+            apiKeyHash
+        ];
+        expiration = usageApiKey.expiration;
+        blockNumber = block.number;
+        allowed = _canExecuteAction(account, usageApiKey, cidHash);
+    }
+
+    function _canExecuteAction(
+        AppStorage.Account storage account,
+        AppStorage.UsageApiKey storage usageApiKey,
+        uint256 cidHash
+    ) internal view returns (bool) {
         if (_isExpired(usageApiKey)) {
             return false; // expired key authorizes nothing
         }
@@ -623,7 +759,68 @@ contract ViewsFacet {
         AppStorage.UsageApiKey storage usageApiKey = account.usageApiKeys[
             apiKeyHash
         ];
+        return
+            _canUseWalletInAction(
+                account,
+                usageApiKey,
+                cidHash,
+                walletAddress
+            );
+    }
 
+    /// @notice Atomic wallet-use check returning the decision together with the owning
+    ///         master account hash, calling key expiration, and evaluated block number.
+    /// @dev Mirrors `canUseWalletInActionFast` and lets callers enforce master-account
+    ///      invalidation and block-watermark freshness in a single `eth_call`.
+    ///      `blockNumber` uses EVM `block.number`, which matches RPC/receipt/log block
+    ///      numbers on Base / OP Stack / standard EVM chains (not Arbitrum/Orbit where
+    ///      `block.number` reflects the L1 parent chain).
+    /// @param apiKeyHash Calling API key hash (master or usage).
+    /// @param cidHash Keccak256 hash of the Lit Action IPFS CID.
+    /// @param walletAddress PKP wallet address requested by the action.
+    /// @return allowed Whether `apiKeyHash` may use `walletAddress` inside `cidHash`.
+    /// @return masterAccountHash The owning master account hash.
+    /// @return expiration The calling usage key's Unix expiration timestamp (0 if never expires).
+    /// @return blockNumber The block number at which the view was evaluated.
+    function canUseWalletInActionWithMeta(
+        uint256 apiKeyHash,
+        uint256 cidHash,
+        address walletAddress
+    )
+        public
+        view
+        returns (
+            bool allowed,
+            uint256 masterAccountHash,
+            uint256 expiration,
+            uint256 blockNumber
+        )
+    {
+        AppStorage.AccountConfigStorage storage s = AppStorage.getStorage();
+        masterAccountHash = s.allApiKeyHashesToMaster[apiKeyHash];
+        if (masterAccountHash == 0) {
+            revert AppStorage.AccountDoesNotExist(apiKeyHash);
+        }
+        AppStorage.Account storage account = s.accounts[masterAccountHash];
+        AppStorage.UsageApiKey storage usageApiKey = account.usageApiKeys[
+            apiKeyHash
+        ];
+        expiration = usageApiKey.expiration;
+        blockNumber = block.number;
+        allowed = _canUseWalletInAction(
+            account,
+            usageApiKey,
+            cidHash,
+            walletAddress
+        );
+    }
+
+    function _canUseWalletInAction(
+        AppStorage.Account storage account,
+        AppStorage.UsageApiKey storage usageApiKey,
+        uint256 cidHash,
+        address walletAddress
+    ) internal view returns (bool) {
         if (_isExpired(usageApiKey)) {
             return false; // expired key authorizes nothing
         }
@@ -660,7 +857,66 @@ contract ViewsFacet {
         AppStorage.UsageApiKey storage usageApiKey = account.usageApiKeys[
             apiKeyHash
         ];
+        return
+            _canExecuteActionAndUseWallet(
+                account,
+                usageApiKey,
+                cidHash,
+                walletAddress
+            );
+    }
 
+    /// @notice Combined action-execution and wallet-use check returning both decisions
+    ///         together with the owning master account hash, calling key expiration, and
+    ///         evaluated block number.
+    /// @param apiKeyHash Calling API key hash (master or usage).
+    /// @param cidHash Keccak256 hash of the Lit Action IPFS CID.
+    /// @param walletAddress PKP wallet address requested by the action.
+    /// @return canExecute Whether `apiKeyHash` may execute `cidHash`.
+    /// @return canUseWallet Whether `apiKeyHash` may use `walletAddress` inside `cidHash`.
+    /// @return masterAccountHash The owning master account hash.
+    /// @return expiration The calling usage key's Unix expiration timestamp (0 if never expires).
+    /// @return blockNumber The block number at which the view was evaluated.
+    function canExecuteActionAndUseWalletWithMeta(
+        uint256 apiKeyHash,
+        uint256 cidHash,
+        address walletAddress
+    )
+        public
+        view
+        returns (
+            bool canExecute,
+            bool canUseWallet,
+            uint256 masterAccountHash,
+            uint256 expiration,
+            uint256 blockNumber
+        )
+    {
+        AppStorage.AccountConfigStorage storage s = AppStorage.getStorage();
+        masterAccountHash = s.allApiKeyHashesToMaster[apiKeyHash];
+        if (masterAccountHash == 0) {
+            revert AppStorage.AccountDoesNotExist(apiKeyHash);
+        }
+        AppStorage.Account storage account = s.accounts[masterAccountHash];
+        AppStorage.UsageApiKey storage usageApiKey = account.usageApiKeys[
+            apiKeyHash
+        ];
+        expiration = usageApiKey.expiration;
+        blockNumber = block.number;
+        (canExecute, canUseWallet) = _canExecuteActionAndUseWallet(
+            account,
+            usageApiKey,
+            cidHash,
+            walletAddress
+        );
+    }
+
+    function _canExecuteActionAndUseWallet(
+        AppStorage.Account storage account,
+        AppStorage.UsageApiKey storage usageApiKey,
+        uint256 cidHash,
+        address walletAddress
+    ) internal view returns (bool canExecute, bool canUseWallet) {
         if (_isExpired(usageApiKey)) {
             return (false, false); // expired key authorizes nothing
         }

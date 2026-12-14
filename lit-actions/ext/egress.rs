@@ -99,10 +99,45 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
     {
         return true;
     }
+    // Transition forms that carry an IPv4 destination: where a translator or
+    // relay is on-path they deliver to the embedded address.
+    if embedded_transition_ipv4(ip).is_some_and(is_forbidden_ipv4) {
+        return true;
+    }
     ip.is_loopback()                // ::1
         || ip.is_unspecified()      // ::
         || is_unique_local_ipv6(ip) // fc00::/7
-        || is_link_local_ipv6(ip) // fe80::/10
+        || is_link_local_ipv6(ip)   // fe80::/10
+        || is_teredo(ip)            // 2001::/32
+        || is_local_use_nat64(ip) // 64:ff9b:1::/48
+}
+
+/// The IPv4 address embedded in a NAT64 well-known-prefix (`64:ff9b::/96`,
+/// RFC 6052) or 6to4 (`2002::/16`, RFC 3056) address, if `ip` is one.
+fn embedded_transition_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = ip.segments();
+    let from = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        Some(from(s[6], s[7]))
+    } else if s[0] == 0x2002 {
+        Some(from(s[1], s[2]))
+    } else {
+        None
+    }
+}
+
+/// 2001::/32 — Teredo (RFC 4380). It embeds a server IPv4 and an obfuscated
+/// client IPv4; the protocol is obsolete, so the whole prefix is refused rather
+/// than decoded.
+fn is_teredo(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    s[0] == 0x2001 && s[1] == 0
+}
+
+/// 64:ff9b:1::/48 — local-use NAT64 (RFC 8215). The IPv4 position inside it is
+/// deployment-defined, and it is never a public destination.
+fn is_local_use_nat64(ip: Ipv6Addr) -> bool {
+    ip.segments()[..3] == [0x64, 0xff9b, 1]
 }
 
 /// 100.64.0.0/10 — carrier-grade NAT / shared address space (RFC 6598).
@@ -251,6 +286,16 @@ mod tests {
             "fd12:3456::1",
             "::ffff:127.0.0.1", // IPv4-mapped loopback
             "::ffff:169.254.169.254",
+            "::127.0.0.1",        // IPv4-compatible
+            "64:ff9b::7f00:1",    // NAT64 -> 127.0.0.1
+            "64:ff9b::a9fe:a9fe", // NAT64 -> 169.254.169.254
+            "64:ff9b::a00:1",     // NAT64 -> 10.0.0.1
+            "2002:7f00:1::",      // 6to4 -> 127.0.0.1
+            "2002:a9fe:a9fe::1",  // 6to4 -> 169.254.169.254
+            "2002:c0a8:101:5::9", // 6to4 -> 192.168.1.1
+            "2001:0:7f00:1::",    // Teredo, server 127.0.0.1
+            "2001::f5ff:fffe",    // Teredo, obfuscated client 10.0.0.1
+            "64:ff9b:1::7f00:1",  // local-use NAT64
         ] {
             assert!(forbidden(ip), "{ip} should be forbidden");
         }
@@ -266,6 +311,10 @@ mod tests {
             "100.128.0.1",          // just outside CGNAT 100.64/10
             "198.20.0.1",           // just outside benchmarking
             "2606:4700:4700::1111", // cloudflare v6
+            "64:ff9b::808:808",     // NAT64 -> 8.8.8.8 (IPv6-only + DNS64 hosts)
+            "2002:808:808::1",      // 6to4 -> 8.8.8.8
+            "2001:db8::1",          // 2001::/16 outside Teredo's /32
+            "2001:4860:4860::8888", // google v6
         ] {
             assert!(!forbidden(ip), "{ip} should be allowed");
         }

@@ -126,6 +126,17 @@ impl ApiStatus {
         }
     }
 
+    /// Same response as [`Self::internal_server_error`], but the error text is
+    /// kept out of the logs. Use it when the error can carry caller-controlled
+    /// content, such as an exception thrown by a Lit Action.
+    pub fn internal_server_error_unlogged(e: anyhow::Error, message: impl Into<String>) -> Self {
+        error!("internal_server_error: details returned to the caller only");
+        Self {
+            status: Status::InternalServerError,
+            message: format!("{}: {:?}", message.into(), e),
+        }
+    }
+
     pub fn bad_request(e: anyhow::Error, message: impl Into<String>) -> Self {
         let message = format!("{}: {:?}", message.into(), e);
         warn!("bad_request: {:?}", message);

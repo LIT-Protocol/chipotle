@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alloy::primitives::Address;
 use lit_actions_grpc::proto::{AesEncryptRequest, UnionResponse};
-use lit_api_server::accounts::blockchain_cache::{self, CachedPermission, GrantDeadline};
+use lit_api_server::accounts::blockchain_cache::{
+    self, CachedMeta, CachedPermission, GrantDeadline,
+};
 use lit_api_server::accounts::can_execute_action;
 use lit_api_server::actions::client::{Client, ClientBuilder};
 use lit_api_server::utils::parse_with_hash::{api_key_hash, ipfs_cid_to_u256};
@@ -40,14 +42,27 @@ fn client(api_key: &str) -> Client {
 /// Cache a wallet grant for `api_key`, as a lookup before expiry would.
 async fn grant_wallet(api_key: &str, deadline: GrantDeadline) {
     let cache = blockchain_cache::get().unwrap();
+    let hash = api_key_hash(api_key);
     let key = cache.use_wallet_key(
-        api_key_hash(api_key),
+        hash,
         ipfs_cid_to_u256(CID).unwrap(),
         WALLET.parse::<Address>().unwrap(),
     );
     cache
         .use_wallet_cache()
-        .insert(key, CachedPermission::new(true, deadline))
+        .insert(
+            key,
+            CachedPermission::with_meta(
+                true,
+                deadline,
+                CachedMeta {
+                    key_gen: key.key_gen,
+                    master_hash: hash,
+                    master_gen: key.master_gen,
+                    global_epoch: key.global_epoch,
+                },
+            ),
+        )
         .await;
 }
 
@@ -55,10 +70,23 @@ async fn grant_wallet(api_key: &str, deadline: GrantDeadline) {
 async fn grant_execution(api_key: &str, deadline: GrantDeadline) {
     blockchain_cache::init();
     let cache = blockchain_cache::get().unwrap();
-    let key = cache.execute_action_key(api_key_hash(api_key), ipfs_cid_to_u256(CID).unwrap());
+    let hash = api_key_hash(api_key);
+    let key = cache.execute_action_key(hash, ipfs_cid_to_u256(CID).unwrap());
     cache
         .execute_action_cache()
-        .insert(key, CachedPermission::new(true, deadline))
+        .insert(
+            key,
+            CachedPermission::with_meta(
+                true,
+                deadline,
+                CachedMeta {
+                    key_gen: key.key_gen,
+                    master_hash: hash,
+                    master_gen: key.master_gen,
+                    global_epoch: key.global_epoch,
+                },
+            ),
+        )
         .await;
 }
 
