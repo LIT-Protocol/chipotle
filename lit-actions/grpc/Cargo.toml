@@ -7,7 +7,6 @@ publish = { workspace = true }
 
 [lib]
 path = "lib.rs"
-test = false
 doctest = false
 
 [dependencies]

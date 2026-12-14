@@ -26,7 +26,9 @@ use std::sync::Arc;
 use tracing::{Instrument, instrument};
 
 #[allow(clippy::too_many_arguments)]
-#[instrument(name = "core_features::lit_action", level = "debug", skip_all, err)]
+// NOTE: `err` intentionally omitted — a failed run's error message carries text
+// thrown by the action, which may include secret material.
+#[instrument(name = "core_features::lit_action", level = "debug", skip_all)]
 pub async fn lit_action(
     request_span: &RequestSpan,
     api_key: &str,
@@ -133,7 +135,7 @@ pub async fn lit_action(
         .await
     {
         Ok(result) => result,
-        Err(e) => return Err(anyhow::anyhow!("Actions failed with : {:?}", e).into()),
+        Err(e) => return Err(action_failure_status(&e)),
     };
 
     let response = match serde_json::from_str::<serde_json::Value>(&result.response) {
@@ -151,6 +153,16 @@ pub async fn lit_action(
     };
 
     Ok(lit_action_response)
+}
+
+/// The response for a failed action run. The caller gets the full error. It can
+/// carry text thrown by the action, so it is not logged; `execute_js` logs the
+/// failure category.
+pub(crate) fn action_failure_status(e: &crate::error::Error) -> ApiStatus {
+    ApiStatus::internal_server_error_unlogged(
+        anyhow::anyhow!("Actions failed with : {:?}", e),
+        "Internal server error.",
+    )
 }
 
 /// CPL-351: metadata about the action code cached for the caller's master

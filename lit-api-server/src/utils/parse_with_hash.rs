@@ -58,7 +58,9 @@ pub fn pkp_id_to_h160(s: &str) -> Result<Address, ApiStatus> {
 pub fn wallet_string_to_h160(s: &str) -> Result<Address, ApiStatus> {
     if !(s.starts_with("0x") || s.starts_with("0X")) {
         return Err(ApiStatus::bad_request(
-            anyhow::anyhow!("Address must be prefixed with 0x: {}", s),
+            // Do not echo `s`: a Lit Action passes this value, and the error
+            // is logged.
+            anyhow::anyhow!("Address must be prefixed with 0x"),
             "Unable to parse wallet address",
         ));
     }

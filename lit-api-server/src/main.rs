@@ -245,10 +245,33 @@ async fn main() -> Result<(), rocket::Error> {
     // aren't re-initialized (and don't re-log) on every Rocket rebuild.
     accounts::blockchain_cache::init();
 
+    // Preflight-check that the AccountConfig diamond has all six required
+    // `*WithMeta` / `resolveToMaster` selectors on a unified `ViewsFacet` and
+    // that the configured chain's `block.number` matches RPC block heights.
+    // Definitively incompatible deployments mark `/health` 503 (preventing
+    // blue/green cutover) and re-probe until the diamondCut lands.
+    let views_facet_readiness = accounts::init_views_facet_readiness().await;
+
     // Watch the AccountConfig contract for account/permission mutation events
     // (WritesFacet) and invalidate the corresponding blockchain-cache entries,
     // so on-chain changes made outside this process are reflected before TTL.
-    lit_api_server::account_events::start_account_event_listener();
+    // Runs under the in-process supervisor with a persisted block watermark so
+    // transient RPC failures never kill invalidation permanently and
+    // outage-period revocations are replayed rather than skipped.
+    {
+        let watermark = lit_api_server::account_events::new_block_watermark();
+        supervisor::supervise(
+            "account_event_listener",
+            task_health.clone(),
+            supervisor_policy,
+            move |state| {
+                lit_api_server::account_events::run_supervised_account_event_listener(
+                    watermark.clone(),
+                    state,
+                )
+            },
+        );
+    }
 
     // CPL-351: secondary metadata index correlating cached action code with the
     // master account that ran it. Lives outside the restart loop (like the cache
@@ -329,6 +352,7 @@ async fn main() -> Result<(), rocket::Error> {
             signer_pool.clone(),
             chain_config.clone(),
             cpu_monitor.clone(),
+            views_facet_readiness.clone(),
             rate_limiter.clone(),
             stripe_state.clone(),
             internal_config.clone(),
@@ -455,6 +479,7 @@ fn build_rocket(
     signer_pool: Arc<lit_api_server::accounts::signer_pool::SignerPool>,
     chain_config: Arc<lit_api_server::accounts::chain_config::ChainConfig>,
     cpu_monitor: CpuOverloadMonitor,
+    views_facet_readiness: accounts::ViewsFacetReadiness,
     rate_limiter: RateLimiter,
     stripe_state: Option<Arc<stripe::StripeState>>,
     internal_config: Option<Arc<internal::InternalConfig>>,
@@ -530,6 +555,7 @@ fn build_rocket(
         .manage(signer_pool)
         .manage(chain_config)
         .manage(cpu_monitor)
+        .manage(views_facet_readiness)
         .manage(rate_limiter)
         .manage(stripe_state)
         .manage(internal_config)

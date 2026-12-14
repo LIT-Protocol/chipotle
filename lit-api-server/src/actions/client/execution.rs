@@ -69,9 +69,11 @@ impl Client {
             .await
     }
 
-    // NOTE: `ret` intentionally omitted — ExecutionState contains `response` and `logs`
-    // which are set by user JS code and may include secret material.
-    #[instrument(level = "debug", skip_all, err)]
+    // NOTE: `ret` and `err` intentionally omitted. ExecutionState contains
+    // `response` and `logs`, and a failed run's error carries whatever the
+    // action threw; all of it is set by user JS and may include secret material.
+    // Failures are logged by category only (see `failure_category`).
+    #[instrument(level = "debug", skip_all)]
     pub async fn execute_js(
         &mut self,
         opts: impl Into<ExecutionOptions>,
@@ -92,6 +94,7 @@ impl Client {
             let execution_result = match tokio::time::timeout(timeout, execution).await {
                 Ok(result) => result,
                 Err(_) => {
+                    warn!(category = "client_timeout", "execute_js failed");
                     // Flush any accumulated billing before returning the timeout error.
                     if let Err(e) = self.flush_unbilled_seconds().await {
                         warn!("Billing flush failed on timeout: {e}");
@@ -105,6 +108,8 @@ impl Client {
             match execution_result {
                 Ok(state) => return Ok(state),
                 Err(e) => {
+                    let (category, grpc_code) = failure_category(&e);
+                    warn!(category, ?grpc_code, "execute_js failed");
                     let last_error = if let Some(status) = e.downcast_ref::<Status>() {
                         let msg = status.message().to_string();
                         match status.code() {
@@ -162,7 +167,9 @@ impl Client {
         }
     }
 
-    #[instrument(level = "debug", skip(self), err)]
+    // NOTE: `code` and `globals` (the caller's js_params) must stay out of the
+    // span, and so must the error, which carries text thrown by the action.
+    #[instrument(level = "debug", skip_all, fields(call_depth = call_depth))]
     pub(crate) async fn execute_js_inner(
         &mut self,
         code: String,
@@ -258,7 +265,7 @@ impl Client {
                         // of per-second metering.
                         self.flush_unbilled_seconds().await?;
                         if !res.success {
-                            bail!(res.error);
+                            bail!(ActionFailure(res.error));
                         }
                         // Return current state, which might be updated by subsequent code executions
                         return Ok(self.state.clone());
@@ -292,6 +299,39 @@ impl Client {
             warn!("Billing flush failed after error exit: {e}");
         }
         loop_result
+    }
+}
+
+/// The error an action run ended with. Its text is written by the action
+/// (a thrown exception, for instance), so it may hold caller secrets: return it
+/// to the caller, never log it or record it on a span.
+#[derive(Debug)]
+struct ActionFailure(String);
+
+impl std::fmt::Display for ActionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ActionFailure {}
+
+/// What kind of failure ended a run, for logs. Only the category and the gRPC
+/// status code are safe to log: the error text itself can come from the action.
+fn failure_category(e: &anyhow::Error) -> (&'static str, Option<Code>) {
+    if let Some(status) = e.downcast_ref::<Status>() {
+        ("grpc_status", Some(status.code()))
+    } else if e.downcast_ref::<TransportError>().is_some() {
+        ("grpc_transport", None)
+    } else if e
+        .downcast_ref::<flume::SendError<ExecuteJsRequest>>()
+        .is_some()
+    {
+        ("grpc_send", None)
+    } else if e.downcast_ref::<ActionFailure>().is_some() {
+        ("action_error", None)
+    } else {
+        ("internal", None)
     }
 }
 
@@ -405,6 +445,135 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::future::{Ready, ready};
+
+    const CODE_CANARY: &str = "CODE-CANARY-7f3a";
+    const PARAM_CANARY: &str = "PARAM-CANARY-91bc";
+    const THROWN_CANARY: &str = "THROWN-CANARY-c2d8";
+
+    /// Stands in for lit-actions: reads the execution request, then reports
+    /// the run as failed with an error that repeats a caller secret, as an
+    /// action that throws one of its params does.
+    struct FailingAction;
+
+    #[lit_actions_grpc::tonic::async_trait]
+    impl action_server::Action for FailingAction {
+        type ExecuteJsStream =
+            futures::stream::BoxStream<'static, std::result::Result<ExecuteJsResponse, Status>>;
+
+        async fn execute_js(
+            &self,
+            request: Request<lit_actions_grpc::tonic::Streaming<ExecuteJsRequest>>,
+        ) -> std::result::Result<lit_actions_grpc::tonic::Response<Self::ExecuteJsStream>, Status>
+        {
+            // The client sends its request only once the response stream is
+            // open, so read it from inside the stream.
+            let mut inbound = request.into_inner();
+            let reply = async move {
+                let received = match inbound.message().await?.and_then(|m| m.union) {
+                    Some(UnionRequest::Execute(req)) => {
+                        req.code.contains(CODE_CANARY)
+                            && String::from_utf8_lossy(&req.js_params.unwrap_or_default())
+                                .contains(PARAM_CANARY)
+                    }
+                    _ => false,
+                };
+                let error = if received {
+                    format!("Uncaught Error: bad token {THROWN_CANARY}")
+                } else {
+                    "the mock did not receive the code and js_params".to_string()
+                };
+                Ok(ExecutionResult {
+                    success: false,
+                    error,
+                }
+                .into())
+            };
+            Ok(lit_actions_grpc::tonic::Response::new(
+                futures::StreamExt::boxed(futures::stream::once(reply)),
+            ))
+        }
+    }
+
+    async fn start_failing_action_server() -> PathBuf {
+        // Keep the name short: Unix socket paths are limited to ~100 bytes.
+        let socket_path = std::env::temp_dir().join(format!(
+            "la-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos())
+        ));
+        let server = tokio::spawn(unix::start_server(
+            action_server::ActionServer::new(FailingAction),
+            socket_path.clone(),
+            None::<std::future::Ready<()>>,
+        ));
+        for _ in 0..500 {
+            if socket_path.exists() {
+                return socket_path;
+            }
+            assert!(
+                !server.is_finished(),
+                "mock action server stopped before listening on {socket_path:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("mock action server never listened on {socket_path:?}");
+    }
+
+    /// Source, js_params and thrown error text reach the caller but never the
+    /// logs or spans.
+    #[tokio::test]
+    async fn failed_run_keeps_code_params_and_error_text_out_of_telemetry() {
+        use crate::observability::log_capture::CapturedLogs;
+
+        let socket_path = start_failing_action_server().await;
+        let mut client = crate::actions::client::ClientBuilder::default()
+            .socket_path(socket_path.clone())
+            .max_retries(0)
+            .build()
+            .expect("client builds");
+
+        let (logs, guard) = CapturedLogs::start();
+        let err = client
+            .execute_js(ExecutionOptions {
+                code: format!("throw new Error('{CODE_CANARY}')"),
+                globals: Some(serde_json::json!({ "token": PARAM_CANARY })),
+                ..Default::default()
+            })
+            .await
+            .expect_err("the run fails");
+        // The route turns the failure into the caller's response this way.
+        let status = crate::core::core_features::action_failure_status(&err);
+        drop(guard);
+        let _ = std::fs::remove_file(socket_path);
+
+        // The caller still gets the full error.
+        assert!(err.to_string().contains(THROWN_CANARY), "{err}");
+        assert!(status.message.contains(THROWN_CANARY), "{}", status.message);
+
+        let logs = logs.text();
+        // The capture saw the run, and the failure is still visible by category.
+        assert!(logs.contains("span execute_js_inner"), "{logs}");
+        assert!(logs.contains("call_depth=0"), "{logs}");
+        assert!(logs.contains("category=\"action_error\""), "{logs}");
+        for canary in [CODE_CANARY, PARAM_CANARY, THROWN_CANARY] {
+            assert!(!logs.contains(canary), "{canary} leaked into: {logs}");
+        }
+    }
+
+    #[test]
+    fn failure_category_names_the_kind_without_the_text() {
+        assert_eq!(
+            failure_category(&anyhow::Error::new(ActionFailure("secret".into()))),
+            ("action_error", None)
+        );
+        assert_eq!(
+            failure_category(&anyhow::Error::new(Status::deadline_exceeded("secret"))),
+            ("grpc_status", Some(Code::DeadlineExceeded))
+        );
+        assert_eq!(failure_category(&anyhow!("secret")), ("internal", None));
+    }
 
     fn insufficient(available_cents: i64, seconds: u64) -> anyhow::Error {
         anyhow::Error::new(BillingError::InsufficientCredits {

@@ -2090,6 +2090,35 @@ const LISTEN_UNSUPPORTED: &str =
     r#"await Deno.connect({ hostname: "127.0.0.1", port: 1234 })"#,
     r#"NotCapable: Requires net access to "127.0.0.1:1234", run again with the --allow-net flag"#
 )]
+// Internal IPv4 destinations spelled as IPv6 are denied on raw sockets too.
+// The mapped literal is a control: Deno already normalizes mapped *literals*.
+// The DNS-resolved mapped case is covered at the permission check in
+// `server/egress.rs` (`resolved_ipv4_in_ipv6_addresses_are_denied`).
+#[case::tcp_connect_ipv4_mapped(
+    r#"await Deno.connect({ hostname: "::ffff:127.0.0.1", port: 1234 })"#,
+    r#"NotCapable: Requires net access to "127.0.0.1:1234", run again with the --allow-net flag"#
+)]
+#[case::tcp_connect_nat64(
+    r#"await Deno.connect({ hostname: "64:ff9b::7f00:1", port: 1234 })"#,
+    r#"NotCapable: Requires net access to "[64:ff9b::7f00:1]:1234", run again with the --allow-net flag"#
+)]
+#[case::tcp_connect_6to4(
+    r#"await Deno.connect({ hostname: "2002:a9fe:a9fe::1", port: 1234 })"#,
+    r#"NotCapable: Requires net access to "[2002:a9fe:a9fe::1]:1234", run again with the --allow-net flag"#
+)]
+#[case::node_tcp_connect_nat64(
+    r#"const { TCP, TCPConnectWrap, constants } = process.binding("tcp_wrap");
+       const handle = new TCP(constants.SOCKET);
+       try {
+           await new Promise((resolve, reject) => {
+               const req = new TCPConnectWrap();
+               req.oncomplete = (status) => status === 0 ? resolve() : reject(new Error(`connect: ${status}`));
+               const status = handle.connect6(req, "64:ff9b::7f00:1", 1234);
+               if (status !== 0) reject(new Error(`connect: ${status}`));
+           });
+       } finally { handle.close(); }"#,
+    r#"NotCapable: Requires net access to "[64:ff9b::7f00:1]:1234", run again with the --allow-net flag"#
+)]
 #[tokio::test]
 async fn feature_gated_deno_apis_throw_instead_of_exiting(
     #[case] probe: &str,

@@ -7,11 +7,14 @@ pub mod private_keys;
 /// Check every wallet operation through the shared blockchain cache. Do not
 /// memoize permissions in ExecutionState: that would bypass the shared cache's
 /// TTL and selective invalidation by API mutations and the account-event listener.
+// NOTE: `wallet_address` is passed by the action and can be any string, so it
+// is not recorded; `ipfs_id` is the action's own CID. `err` is omitted
+// because the caller reports the failure back to the action.
 #[instrument(
     name = "op::can_use_wallet_in_action",
     level = "debug",
-    skip(api_key),
-    err
+    skip_all,
+    fields(ipfs_id = ipfs_id)
 )]
 pub async fn can_use_wallet_in_action(
     api_key: &str,

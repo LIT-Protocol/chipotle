@@ -1670,9 +1670,12 @@ interface AccountConfig {
     function api_payers() external view returns (address[] memory);
     function canExecuteAction(uint256 apiKeyHash, uint256 cidHash) external view returns (bool);
     function canExecuteActionAndUseWallet(uint256 apiKeyHash, uint256 cidHash, address walletAddress) external view returns (bool canExecute, bool canUseWallet);
+    function canExecuteActionAndUseWalletWithMeta(uint256 apiKeyHash, uint256 cidHash, address walletAddress) external view returns (bool canExecute, bool canUseWallet, uint256 masterAccountHash, uint256 expiration, uint256 blockNumber);
     function canExecuteActionFast(uint256 apiKeyHash, uint256 cidHash) external view returns (bool);
+    function canExecuteActionWithMeta(uint256 apiKeyHash, uint256 cidHash) external view returns (bool allowed, uint256 masterAccountHash, uint256 expiration, uint256 blockNumber);
     function canUseWalletInAction(uint256 apiKeyHash, uint256 cidHash, address walletAddress) external view returns (bool);
     function canUseWalletInActionFast(uint256 apiKeyHash, uint256 cidHash, address walletAddress) external view returns (bool);
+    function canUseWalletInActionWithMeta(uint256 apiKeyHash, uint256 cidHash, address walletAddress) external view returns (bool allowed, uint256 masterAccountHash, uint256 expiration, uint256 blockNumber);
     function configOperator() external view returns (address);
     function convertToChainSecuredAccount(uint256 apiKeyHash, address newAdminWalletAddress) external;
     function creditApiKey(uint256 apiKeyHash, uint256 amount) external;
@@ -1682,7 +1685,9 @@ interface AccountConfig {
     function getPathOwnerMaster(uint256 derivationPath) external view returns (uint256);
     function getPkpOwnerMaster(address pkpId) external view returns (uint256);
     function getPricing(uint256 pricingItemId) external view returns (uint256);
+    function getProtectedWalletsWithMeta(uint256 apiKeyHash) external view returns (address adminWallet, address billingWallet, uint256 masterAccountHash, uint256 blockNumber);
     function getWalletDerivation(uint256 apiKeyHash, address walletAddress) external view returns (uint256);
+    function getWalletDerivationWithMeta(uint256 apiKeyHash, address walletAddress) external view returns (uint256 derivation, uint256 masterAccountHash, uint256 blockNumber);
     function groupIdsForAction(uint256 apiKeyHash, uint256 cidHash) external view returns (uint256[] memory);
     function groupIdsForActionAndWallet(uint256 apiKeyHash, uint256 cidHash, address walletAddress) external view returns (uint256[] memory);
     function indexToAccountHashAt(uint256 index) external view returns (uint256);
@@ -1711,6 +1716,7 @@ interface AccountConfig {
     function removeUsageApiKey(uint256 accountApiKeyHash, uint256 usageApiKeyHash) external;
     function removeWalletDerivation(uint256 apiKeyHash, address pkpId) external;
     function requestedApiPayerCount() external view returns (uint256);
+    function resolveToMaster(uint256 apiKeyHash) external view returns (uint256);
     function serverTrigger(uint256 value) external;
     function setAdminApiPayerAccount(address newAdminApiPayerAccount) external;
     function setApiPayers(address[] memory newApiPayers) external;
@@ -2019,6 +2025,55 @@ interface AccountConfig {
   },
   {
     "type": "function",
+    "name": "canExecuteActionAndUseWalletWithMeta",
+    "inputs": [
+      {
+        "name": "apiKeyHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "cidHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "walletAddress",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "canExecute",
+        "type": "bool",
+        "internalType": "bool"
+      },
+      {
+        "name": "canUseWallet",
+        "type": "bool",
+        "internalType": "bool"
+      },
+      {
+        "name": "masterAccountHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "expiration",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "blockNumber",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "canExecuteActionFast",
     "inputs": [
       {
@@ -2037,6 +2092,45 @@ interface AccountConfig {
         "name": "",
         "type": "bool",
         "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "canExecuteActionWithMeta",
+    "inputs": [
+      {
+        "name": "apiKeyHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "cidHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "allowed",
+        "type": "bool",
+        "internalType": "bool"
+      },
+      {
+        "name": "masterAccountHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "expiration",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "blockNumber",
+        "type": "uint256",
+        "internalType": "uint256"
       }
     ],
     "stateMutability": "view"
@@ -2095,6 +2189,50 @@ interface AccountConfig {
         "name": "",
         "type": "bool",
         "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "canUseWalletInActionWithMeta",
+    "inputs": [
+      {
+        "name": "apiKeyHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "cidHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "walletAddress",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "allowed",
+        "type": "bool",
+        "internalType": "bool"
+      },
+      {
+        "name": "masterAccountHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "expiration",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "blockNumber",
+        "type": "uint256",
+        "internalType": "uint256"
       }
     ],
     "stateMutability": "view"
@@ -2263,6 +2401,40 @@ interface AccountConfig {
   },
   {
     "type": "function",
+    "name": "getProtectedWalletsWithMeta",
+    "inputs": [
+      {
+        "name": "apiKeyHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "adminWallet",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "billingWallet",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "masterAccountHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "blockNumber",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "getWalletDerivation",
     "inputs": [
       {
@@ -2279,6 +2451,40 @@ interface AccountConfig {
     "outputs": [
       {
         "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "getWalletDerivationWithMeta",
+    "inputs": [
+      {
+        "name": "apiKeyHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "walletAddress",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "derivation",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "masterAccountHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "blockNumber",
         "type": "uint256",
         "internalType": "uint256"
       }
@@ -3108,6 +3314,25 @@ interface AccountConfig {
     "type": "function",
     "name": "requestedApiPayerCount",
     "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "resolveToMaster",
+    "inputs": [
+      {
+        "name": "apiKeyHash",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
     "outputs": [
       {
         "name": "",
@@ -11325,6 +11550,224 @@ pub mod AccountConfig {
         }
     };
     #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
+    /*Function with signature `canExecuteActionAndUseWalletWithMeta(uint256,uint256,address)` and selector `0xc72e491f`.
+    ```solidity
+    function canExecuteActionAndUseWalletWithMeta(uint256 apiKeyHash, uint256 cidHash, address walletAddress) external view returns (bool canExecute, bool canUseWallet, uint256 masterAccountHash, uint256 expiration, uint256 blockNumber);
+    ```*/
+    #[allow(non_camel_case_types, non_snake_case, clippy::pub_underscore_fields)]
+    #[derive(Clone)]
+    pub struct canExecuteActionAndUseWalletWithMetaCall {
+        #[allow(missing_docs)]
+        pub apiKeyHash: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub cidHash: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub walletAddress: alloy::sol_types::private::Address,
+    }
+    #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
+    //Container type for the return parameters of the [`canExecuteActionAndUseWalletWithMeta(uint256,uint256,address)`](canExecuteActionAndUseWalletWithMetaCall) function.
+    #[allow(non_camel_case_types, non_snake_case, clippy::pub_underscore_fields)]
+    #[derive(Clone)]
+    pub struct canExecuteActionAndUseWalletWithMetaReturn {
+        #[allow(missing_docs)]
+        pub canExecute: bool,
+        #[allow(missing_docs)]
+        pub canUseWallet: bool,
+        #[allow(missing_docs)]
+        pub masterAccountHash: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub expiration: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub blockNumber: alloy::sol_types::private::primitives::aliases::U256,
+    }
+    #[allow(
+        non_camel_case_types,
+        non_snake_case,
+        clippy::pub_underscore_fields,
+        clippy::style
+    )]
+    const _: () = {
+        use alloy::sol_types as alloy_sol_types;
+        {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            type UnderlyingSolTuple<'a> = (
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Address,
+            );
+            #[doc(hidden)]
+            type UnderlyingRustTuple<'a> = (
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::Address,
+            );
+            #[cfg(test)]
+            #[allow(dead_code, unreachable_patterns)]
+            fn _type_assertion(_t: alloy_sol_types::private::AssertTypeEq<UnderlyingRustTuple>) {
+                match _t {
+                    alloy_sol_types::private::AssertTypeEq::<
+                        <UnderlyingSolTuple as alloy_sol_types::SolType>::RustType,
+                    >(_) => {}
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<canExecuteActionAndUseWalletWithMetaCall> for UnderlyingRustTuple<'_> {
+                fn from(value: canExecuteActionAndUseWalletWithMetaCall) -> Self {
+                    (value.apiKeyHash, value.cidHash, value.walletAddress)
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<UnderlyingRustTuple<'_>> for canExecuteActionAndUseWalletWithMetaCall {
+                fn from(tuple: UnderlyingRustTuple<'_>) -> Self {
+                    Self {
+                        apiKeyHash: tuple.0,
+                        cidHash: tuple.1,
+                        walletAddress: tuple.2,
+                    }
+                }
+            }
+        }
+        {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            type UnderlyingSolTuple<'a> = (
+                alloy::sol_types::sol_data::Bool,
+                alloy::sol_types::sol_data::Bool,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+            );
+            #[doc(hidden)]
+            type UnderlyingRustTuple<'a> = (
+                bool,
+                bool,
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::primitives::aliases::U256,
+            );
+            #[cfg(test)]
+            #[allow(dead_code, unreachable_patterns)]
+            fn _type_assertion(_t: alloy_sol_types::private::AssertTypeEq<UnderlyingRustTuple>) {
+                match _t {
+                    alloy_sol_types::private::AssertTypeEq::<
+                        <UnderlyingSolTuple as alloy_sol_types::SolType>::RustType,
+                    >(_) => {}
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<canExecuteActionAndUseWalletWithMetaReturn> for UnderlyingRustTuple<'_> {
+                fn from(value: canExecuteActionAndUseWalletWithMetaReturn) -> Self {
+                    (
+                        value.canExecute,
+                        value.canUseWallet,
+                        value.masterAccountHash,
+                        value.expiration,
+                        value.blockNumber,
+                    )
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<UnderlyingRustTuple<'_>> for canExecuteActionAndUseWalletWithMetaReturn {
+                fn from(tuple: UnderlyingRustTuple<'_>) -> Self {
+                    Self {
+                        canExecute: tuple.0,
+                        canUseWallet: tuple.1,
+                        masterAccountHash: tuple.2,
+                        expiration: tuple.3,
+                        blockNumber: tuple.4,
+                    }
+                }
+            }
+        }
+        impl canExecuteActionAndUseWalletWithMetaReturn {
+            fn _tokenize(
+                &self,
+            ) -> <canExecuteActionAndUseWalletWithMetaCall as alloy_sol_types::SolCall>::ReturnToken<
+                '_,
+            >{
+                (
+                    <alloy::sol_types::sol_data::Bool as alloy_sol_types::SolType>::tokenize(
+                        &self.canExecute,
+                    ),
+                    <alloy::sol_types::sol_data::Bool as alloy_sol_types::SolType>::tokenize(
+                        &self.canUseWallet,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.masterAccountHash,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.expiration,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.blockNumber,
+                    ),
+                )
+            }
+        }
+        #[automatically_derived]
+        impl alloy_sol_types::SolCall for canExecuteActionAndUseWalletWithMetaCall {
+            type Parameters<'a> = (
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Address,
+            );
+            type Token<'a> = <Self::Parameters<'a> as alloy_sol_types::SolType>::Token<'a>;
+            type Return = canExecuteActionAndUseWalletWithMetaReturn;
+            type ReturnTuple<'a> = (
+                alloy::sol_types::sol_data::Bool,
+                alloy::sol_types::sol_data::Bool,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+            );
+            type ReturnToken<'a> = <Self::ReturnTuple<'a> as alloy_sol_types::SolType>::Token<'a>;
+            const SIGNATURE: &'static str =
+                "canExecuteActionAndUseWalletWithMeta(uint256,uint256,address)";
+            const SELECTOR: [u8; 4] = [199u8, 46u8, 73u8, 31u8];
+            #[inline]
+            fn new<'a>(
+                tuple: <Self::Parameters<'a> as alloy_sol_types::SolType>::RustType,
+            ) -> Self {
+                tuple.into()
+            }
+            #[inline]
+            fn tokenize(&self) -> Self::Token<'_> {
+                (
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.apiKeyHash,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.cidHash,
+                    ),
+                    <alloy::sol_types::sol_data::Address as alloy_sol_types::SolType>::tokenize(
+                        &self.walletAddress,
+                    ),
+                )
+            }
+            #[inline]
+            fn tokenize_returns(ret: &Self::Return) -> Self::ReturnToken<'_> {
+                canExecuteActionAndUseWalletWithMetaReturn::_tokenize(ret)
+            }
+            #[inline]
+            fn abi_decode_returns(data: &[u8]) -> alloy_sol_types::Result<Self::Return> {
+                <Self::ReturnTuple<'_> as alloy_sol_types::SolType>::abi_decode_sequence(data)
+                    .map(Into::into)
+            }
+            #[inline]
+            fn abi_decode_returns_validate(data: &[u8]) -> alloy_sol_types::Result<Self::Return> {
+                <Self::ReturnTuple<'_> as alloy_sol_types::SolType>::abi_decode_sequence_validate(
+                    data,
+                )
+                .map(Into::into)
+            }
+        }
+    };
+    #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
     /*Function with signature `canExecuteActionFast(uint256,uint256)` and selector `0x9fe519de`.
     ```solidity
     function canExecuteActionFast(uint256 apiKeyHash, uint256 cidHash) external view returns (bool);
@@ -11473,6 +11916,203 @@ pub mod AccountConfig {
                     let r: canExecuteActionFastReturn = r.into();
                     r._0
                 })
+            }
+        }
+    };
+    #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
+    /*Function with signature `canExecuteActionWithMeta(uint256,uint256)` and selector `0xb36d5b77`.
+    ```solidity
+    function canExecuteActionWithMeta(uint256 apiKeyHash, uint256 cidHash) external view returns (bool allowed, uint256 masterAccountHash, uint256 expiration, uint256 blockNumber);
+    ```*/
+    #[allow(non_camel_case_types, non_snake_case, clippy::pub_underscore_fields)]
+    #[derive(Clone)]
+    pub struct canExecuteActionWithMetaCall {
+        #[allow(missing_docs)]
+        pub apiKeyHash: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub cidHash: alloy::sol_types::private::primitives::aliases::U256,
+    }
+    #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
+    //Container type for the return parameters of the [`canExecuteActionWithMeta(uint256,uint256)`](canExecuteActionWithMetaCall) function.
+    #[allow(non_camel_case_types, non_snake_case, clippy::pub_underscore_fields)]
+    #[derive(Clone)]
+    pub struct canExecuteActionWithMetaReturn {
+        #[allow(missing_docs)]
+        pub allowed: bool,
+        #[allow(missing_docs)]
+        pub masterAccountHash: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub expiration: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub blockNumber: alloy::sol_types::private::primitives::aliases::U256,
+    }
+    #[allow(
+        non_camel_case_types,
+        non_snake_case,
+        clippy::pub_underscore_fields,
+        clippy::style
+    )]
+    const _: () = {
+        use alloy::sol_types as alloy_sol_types;
+        {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            type UnderlyingSolTuple<'a> = (
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+            );
+            #[doc(hidden)]
+            type UnderlyingRustTuple<'a> = (
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::primitives::aliases::U256,
+            );
+            #[cfg(test)]
+            #[allow(dead_code, unreachable_patterns)]
+            fn _type_assertion(_t: alloy_sol_types::private::AssertTypeEq<UnderlyingRustTuple>) {
+                match _t {
+                    alloy_sol_types::private::AssertTypeEq::<
+                        <UnderlyingSolTuple as alloy_sol_types::SolType>::RustType,
+                    >(_) => {}
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<canExecuteActionWithMetaCall> for UnderlyingRustTuple<'_> {
+                fn from(value: canExecuteActionWithMetaCall) -> Self {
+                    (value.apiKeyHash, value.cidHash)
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<UnderlyingRustTuple<'_>> for canExecuteActionWithMetaCall {
+                fn from(tuple: UnderlyingRustTuple<'_>) -> Self {
+                    Self {
+                        apiKeyHash: tuple.0,
+                        cidHash: tuple.1,
+                    }
+                }
+            }
+        }
+        {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            type UnderlyingSolTuple<'a> = (
+                alloy::sol_types::sol_data::Bool,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+            );
+            #[doc(hidden)]
+            type UnderlyingRustTuple<'a> = (
+                bool,
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::primitives::aliases::U256,
+            );
+            #[cfg(test)]
+            #[allow(dead_code, unreachable_patterns)]
+            fn _type_assertion(_t: alloy_sol_types::private::AssertTypeEq<UnderlyingRustTuple>) {
+                match _t {
+                    alloy_sol_types::private::AssertTypeEq::<
+                        <UnderlyingSolTuple as alloy_sol_types::SolType>::RustType,
+                    >(_) => {}
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<canExecuteActionWithMetaReturn> for UnderlyingRustTuple<'_> {
+                fn from(value: canExecuteActionWithMetaReturn) -> Self {
+                    (
+                        value.allowed,
+                        value.masterAccountHash,
+                        value.expiration,
+                        value.blockNumber,
+                    )
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<UnderlyingRustTuple<'_>> for canExecuteActionWithMetaReturn {
+                fn from(tuple: UnderlyingRustTuple<'_>) -> Self {
+                    Self {
+                        allowed: tuple.0,
+                        masterAccountHash: tuple.1,
+                        expiration: tuple.2,
+                        blockNumber: tuple.3,
+                    }
+                }
+            }
+        }
+        impl canExecuteActionWithMetaReturn {
+            fn _tokenize(
+                &self,
+            ) -> <canExecuteActionWithMetaCall as alloy_sol_types::SolCall>::ReturnToken<'_>
+            {
+                (
+                    <alloy::sol_types::sol_data::Bool as alloy_sol_types::SolType>::tokenize(
+                        &self.allowed,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.masterAccountHash,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.expiration,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.blockNumber,
+                    ),
+                )
+            }
+        }
+        #[automatically_derived]
+        impl alloy_sol_types::SolCall for canExecuteActionWithMetaCall {
+            type Parameters<'a> = (
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+            );
+            type Token<'a> = <Self::Parameters<'a> as alloy_sol_types::SolType>::Token<'a>;
+            type Return = canExecuteActionWithMetaReturn;
+            type ReturnTuple<'a> = (
+                alloy::sol_types::sol_data::Bool,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+            );
+            type ReturnToken<'a> = <Self::ReturnTuple<'a> as alloy_sol_types::SolType>::Token<'a>;
+            const SIGNATURE: &'static str = "canExecuteActionWithMeta(uint256,uint256)";
+            const SELECTOR: [u8; 4] = [179u8, 109u8, 91u8, 119u8];
+            #[inline]
+            fn new<'a>(
+                tuple: <Self::Parameters<'a> as alloy_sol_types::SolType>::RustType,
+            ) -> Self {
+                tuple.into()
+            }
+            #[inline]
+            fn tokenize(&self) -> Self::Token<'_> {
+                (
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.apiKeyHash,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.cidHash,
+                    ),
+                )
+            }
+            #[inline]
+            fn tokenize_returns(ret: &Self::Return) -> Self::ReturnToken<'_> {
+                canExecuteActionWithMetaReturn::_tokenize(ret)
+            }
+            #[inline]
+            fn abi_decode_returns(data: &[u8]) -> alloy_sol_types::Result<Self::Return> {
+                <Self::ReturnTuple<'_> as alloy_sol_types::SolType>::abi_decode_sequence(data)
+                    .map(Into::into)
+            }
+            #[inline]
+            fn abi_decode_returns_validate(data: &[u8]) -> alloy_sol_types::Result<Self::Return> {
+                <Self::ReturnTuple<'_> as alloy_sol_types::SolType>::abi_decode_sequence_validate(
+                    data,
+                )
+                .map(Into::into)
             }
         }
     };
@@ -11795,6 +12435,212 @@ pub mod AccountConfig {
                     let r: canUseWalletInActionFastReturn = r.into();
                     r._0
                 })
+            }
+        }
+    };
+    #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
+    /*Function with signature `canUseWalletInActionWithMeta(uint256,uint256,address)` and selector `0x440f6416`.
+    ```solidity
+    function canUseWalletInActionWithMeta(uint256 apiKeyHash, uint256 cidHash, address walletAddress) external view returns (bool allowed, uint256 masterAccountHash, uint256 expiration, uint256 blockNumber);
+    ```*/
+    #[allow(non_camel_case_types, non_snake_case, clippy::pub_underscore_fields)]
+    #[derive(Clone)]
+    pub struct canUseWalletInActionWithMetaCall {
+        #[allow(missing_docs)]
+        pub apiKeyHash: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub cidHash: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub walletAddress: alloy::sol_types::private::Address,
+    }
+    #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
+    //Container type for the return parameters of the [`canUseWalletInActionWithMeta(uint256,uint256,address)`](canUseWalletInActionWithMetaCall) function.
+    #[allow(non_camel_case_types, non_snake_case, clippy::pub_underscore_fields)]
+    #[derive(Clone)]
+    pub struct canUseWalletInActionWithMetaReturn {
+        #[allow(missing_docs)]
+        pub allowed: bool,
+        #[allow(missing_docs)]
+        pub masterAccountHash: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub expiration: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub blockNumber: alloy::sol_types::private::primitives::aliases::U256,
+    }
+    #[allow(
+        non_camel_case_types,
+        non_snake_case,
+        clippy::pub_underscore_fields,
+        clippy::style
+    )]
+    const _: () = {
+        use alloy::sol_types as alloy_sol_types;
+        {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            type UnderlyingSolTuple<'a> = (
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Address,
+            );
+            #[doc(hidden)]
+            type UnderlyingRustTuple<'a> = (
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::Address,
+            );
+            #[cfg(test)]
+            #[allow(dead_code, unreachable_patterns)]
+            fn _type_assertion(_t: alloy_sol_types::private::AssertTypeEq<UnderlyingRustTuple>) {
+                match _t {
+                    alloy_sol_types::private::AssertTypeEq::<
+                        <UnderlyingSolTuple as alloy_sol_types::SolType>::RustType,
+                    >(_) => {}
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<canUseWalletInActionWithMetaCall> for UnderlyingRustTuple<'_> {
+                fn from(value: canUseWalletInActionWithMetaCall) -> Self {
+                    (value.apiKeyHash, value.cidHash, value.walletAddress)
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<UnderlyingRustTuple<'_>> for canUseWalletInActionWithMetaCall {
+                fn from(tuple: UnderlyingRustTuple<'_>) -> Self {
+                    Self {
+                        apiKeyHash: tuple.0,
+                        cidHash: tuple.1,
+                        walletAddress: tuple.2,
+                    }
+                }
+            }
+        }
+        {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            type UnderlyingSolTuple<'a> = (
+                alloy::sol_types::sol_data::Bool,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+            );
+            #[doc(hidden)]
+            type UnderlyingRustTuple<'a> = (
+                bool,
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::primitives::aliases::U256,
+            );
+            #[cfg(test)]
+            #[allow(dead_code, unreachable_patterns)]
+            fn _type_assertion(_t: alloy_sol_types::private::AssertTypeEq<UnderlyingRustTuple>) {
+                match _t {
+                    alloy_sol_types::private::AssertTypeEq::<
+                        <UnderlyingSolTuple as alloy_sol_types::SolType>::RustType,
+                    >(_) => {}
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<canUseWalletInActionWithMetaReturn> for UnderlyingRustTuple<'_> {
+                fn from(value: canUseWalletInActionWithMetaReturn) -> Self {
+                    (
+                        value.allowed,
+                        value.masterAccountHash,
+                        value.expiration,
+                        value.blockNumber,
+                    )
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<UnderlyingRustTuple<'_>> for canUseWalletInActionWithMetaReturn {
+                fn from(tuple: UnderlyingRustTuple<'_>) -> Self {
+                    Self {
+                        allowed: tuple.0,
+                        masterAccountHash: tuple.1,
+                        expiration: tuple.2,
+                        blockNumber: tuple.3,
+                    }
+                }
+            }
+        }
+        impl canUseWalletInActionWithMetaReturn {
+            fn _tokenize(
+                &self,
+            ) -> <canUseWalletInActionWithMetaCall as alloy_sol_types::SolCall>::ReturnToken<'_>
+            {
+                (
+                    <alloy::sol_types::sol_data::Bool as alloy_sol_types::SolType>::tokenize(
+                        &self.allowed,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.masterAccountHash,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.expiration,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.blockNumber,
+                    ),
+                )
+            }
+        }
+        #[automatically_derived]
+        impl alloy_sol_types::SolCall for canUseWalletInActionWithMetaCall {
+            type Parameters<'a> = (
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Address,
+            );
+            type Token<'a> = <Self::Parameters<'a> as alloy_sol_types::SolType>::Token<'a>;
+            type Return = canUseWalletInActionWithMetaReturn;
+            type ReturnTuple<'a> = (
+                alloy::sol_types::sol_data::Bool,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+            );
+            type ReturnToken<'a> = <Self::ReturnTuple<'a> as alloy_sol_types::SolType>::Token<'a>;
+            const SIGNATURE: &'static str = "canUseWalletInActionWithMeta(uint256,uint256,address)";
+            const SELECTOR: [u8; 4] = [68u8, 15u8, 100u8, 22u8];
+            #[inline]
+            fn new<'a>(
+                tuple: <Self::Parameters<'a> as alloy_sol_types::SolType>::RustType,
+            ) -> Self {
+                tuple.into()
+            }
+            #[inline]
+            fn tokenize(&self) -> Self::Token<'_> {
+                (
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.apiKeyHash,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.cidHash,
+                    ),
+                    <alloy::sol_types::sol_data::Address as alloy_sol_types::SolType>::tokenize(
+                        &self.walletAddress,
+                    ),
+                )
+            }
+            #[inline]
+            fn tokenize_returns(ret: &Self::Return) -> Self::ReturnToken<'_> {
+                canUseWalletInActionWithMetaReturn::_tokenize(ret)
+            }
+            #[inline]
+            fn abi_decode_returns(data: &[u8]) -> alloy_sol_types::Result<Self::Return> {
+                <Self::ReturnTuple<'_> as alloy_sol_types::SolType>::abi_decode_sequence(data)
+                    .map(Into::into)
+            }
+            #[inline]
+            fn abi_decode_returns_validate(data: &[u8]) -> alloy_sol_types::Result<Self::Return> {
+                <Self::ReturnTuple<'_> as alloy_sol_types::SolType>::abi_decode_sequence_validate(
+                    data,
+                )
+                .map(Into::into)
             }
         }
     };
@@ -13075,6 +13921,188 @@ pub mod AccountConfig {
         }
     };
     #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
+    /*Function with signature `getProtectedWalletsWithMeta(uint256)` and selector `0x51c9ecf8`.
+    ```solidity
+    function getProtectedWalletsWithMeta(uint256 apiKeyHash) external view returns (address adminWallet, address billingWallet, uint256 masterAccountHash, uint256 blockNumber);
+    ```*/
+    #[allow(non_camel_case_types, non_snake_case, clippy::pub_underscore_fields)]
+    #[derive(Clone)]
+    pub struct getProtectedWalletsWithMetaCall {
+        #[allow(missing_docs)]
+        pub apiKeyHash: alloy::sol_types::private::primitives::aliases::U256,
+    }
+    #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
+    //Container type for the return parameters of the [`getProtectedWalletsWithMeta(uint256)`](getProtectedWalletsWithMetaCall) function.
+    #[allow(non_camel_case_types, non_snake_case, clippy::pub_underscore_fields)]
+    #[derive(Clone)]
+    pub struct getProtectedWalletsWithMetaReturn {
+        #[allow(missing_docs)]
+        pub adminWallet: alloy::sol_types::private::Address,
+        #[allow(missing_docs)]
+        pub billingWallet: alloy::sol_types::private::Address,
+        #[allow(missing_docs)]
+        pub masterAccountHash: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub blockNumber: alloy::sol_types::private::primitives::aliases::U256,
+    }
+    #[allow(
+        non_camel_case_types,
+        non_snake_case,
+        clippy::pub_underscore_fields,
+        clippy::style
+    )]
+    const _: () = {
+        use alloy::sol_types as alloy_sol_types;
+        {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            type UnderlyingSolTuple<'a> = (alloy::sol_types::sol_data::Uint<256>,);
+            #[doc(hidden)]
+            type UnderlyingRustTuple<'a> = (alloy::sol_types::private::primitives::aliases::U256,);
+            #[cfg(test)]
+            #[allow(dead_code, unreachable_patterns)]
+            fn _type_assertion(_t: alloy_sol_types::private::AssertTypeEq<UnderlyingRustTuple>) {
+                match _t {
+                    alloy_sol_types::private::AssertTypeEq::<
+                        <UnderlyingSolTuple as alloy_sol_types::SolType>::RustType,
+                    >(_) => {}
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<getProtectedWalletsWithMetaCall> for UnderlyingRustTuple<'_> {
+                fn from(value: getProtectedWalletsWithMetaCall) -> Self {
+                    (value.apiKeyHash,)
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<UnderlyingRustTuple<'_>> for getProtectedWalletsWithMetaCall {
+                fn from(tuple: UnderlyingRustTuple<'_>) -> Self {
+                    Self {
+                        apiKeyHash: tuple.0,
+                    }
+                }
+            }
+        }
+        {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            type UnderlyingSolTuple<'a> = (
+                alloy::sol_types::sol_data::Address,
+                alloy::sol_types::sol_data::Address,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+            );
+            #[doc(hidden)]
+            type UnderlyingRustTuple<'a> = (
+                alloy::sol_types::private::Address,
+                alloy::sol_types::private::Address,
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::primitives::aliases::U256,
+            );
+            #[cfg(test)]
+            #[allow(dead_code, unreachable_patterns)]
+            fn _type_assertion(_t: alloy_sol_types::private::AssertTypeEq<UnderlyingRustTuple>) {
+                match _t {
+                    alloy_sol_types::private::AssertTypeEq::<
+                        <UnderlyingSolTuple as alloy_sol_types::SolType>::RustType,
+                    >(_) => {}
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<getProtectedWalletsWithMetaReturn> for UnderlyingRustTuple<'_> {
+                fn from(value: getProtectedWalletsWithMetaReturn) -> Self {
+                    (
+                        value.adminWallet,
+                        value.billingWallet,
+                        value.masterAccountHash,
+                        value.blockNumber,
+                    )
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<UnderlyingRustTuple<'_>> for getProtectedWalletsWithMetaReturn {
+                fn from(tuple: UnderlyingRustTuple<'_>) -> Self {
+                    Self {
+                        adminWallet: tuple.0,
+                        billingWallet: tuple.1,
+                        masterAccountHash: tuple.2,
+                        blockNumber: tuple.3,
+                    }
+                }
+            }
+        }
+        impl getProtectedWalletsWithMetaReturn {
+            fn _tokenize(
+                &self,
+            ) -> <getProtectedWalletsWithMetaCall as alloy_sol_types::SolCall>::ReturnToken<'_>
+            {
+                (
+                    <alloy::sol_types::sol_data::Address as alloy_sol_types::SolType>::tokenize(
+                        &self.adminWallet,
+                    ),
+                    <alloy::sol_types::sol_data::Address as alloy_sol_types::SolType>::tokenize(
+                        &self.billingWallet,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.masterAccountHash,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.blockNumber,
+                    ),
+                )
+            }
+        }
+        #[automatically_derived]
+        impl alloy_sol_types::SolCall for getProtectedWalletsWithMetaCall {
+            type Parameters<'a> = (alloy::sol_types::sol_data::Uint<256>,);
+            type Token<'a> = <Self::Parameters<'a> as alloy_sol_types::SolType>::Token<'a>;
+            type Return = getProtectedWalletsWithMetaReturn;
+            type ReturnTuple<'a> = (
+                alloy::sol_types::sol_data::Address,
+                alloy::sol_types::sol_data::Address,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+            );
+            type ReturnToken<'a> = <Self::ReturnTuple<'a> as alloy_sol_types::SolType>::Token<'a>;
+            const SIGNATURE: &'static str = "getProtectedWalletsWithMeta(uint256)";
+            const SELECTOR: [u8; 4] = [81u8, 201u8, 236u8, 248u8];
+            #[inline]
+            fn new<'a>(
+                tuple: <Self::Parameters<'a> as alloy_sol_types::SolType>::RustType,
+            ) -> Self {
+                tuple.into()
+            }
+            #[inline]
+            fn tokenize(&self) -> Self::Token<'_> {
+                (
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.apiKeyHash,
+                    ),
+                )
+            }
+            #[inline]
+            fn tokenize_returns(ret: &Self::Return) -> Self::ReturnToken<'_> {
+                getProtectedWalletsWithMetaReturn::_tokenize(ret)
+            }
+            #[inline]
+            fn abi_decode_returns(data: &[u8]) -> alloy_sol_types::Result<Self::Return> {
+                <Self::ReturnTuple<'_> as alloy_sol_types::SolType>::abi_decode_sequence(data)
+                    .map(Into::into)
+            }
+            #[inline]
+            fn abi_decode_returns_validate(data: &[u8]) -> alloy_sol_types::Result<Self::Return> {
+                <Self::ReturnTuple<'_> as alloy_sol_types::SolType>::abi_decode_sequence_validate(
+                    data,
+                )
+                .map(Into::into)
+            }
+        }
+    };
+    #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
     /*Function with signature `getWalletDerivation(uint256,address)` and selector `0x90222cad`.
     ```solidity
     function getWalletDerivation(uint256 apiKeyHash, address walletAddress) external view returns (uint256);
@@ -13227,6 +14255,189 @@ pub mod AccountConfig {
                     let r: getWalletDerivationReturn = r.into();
                     r._0
                 })
+            }
+        }
+    };
+    #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
+    /*Function with signature `getWalletDerivationWithMeta(uint256,address)` and selector `0xbb1c12f7`.
+    ```solidity
+    function getWalletDerivationWithMeta(uint256 apiKeyHash, address walletAddress) external view returns (uint256 derivation, uint256 masterAccountHash, uint256 blockNumber);
+    ```*/
+    #[allow(non_camel_case_types, non_snake_case, clippy::pub_underscore_fields)]
+    #[derive(Clone)]
+    pub struct getWalletDerivationWithMetaCall {
+        #[allow(missing_docs)]
+        pub apiKeyHash: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub walletAddress: alloy::sol_types::private::Address,
+    }
+    #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
+    //Container type for the return parameters of the [`getWalletDerivationWithMeta(uint256,address)`](getWalletDerivationWithMetaCall) function.
+    #[allow(non_camel_case_types, non_snake_case, clippy::pub_underscore_fields)]
+    #[derive(Clone)]
+    pub struct getWalletDerivationWithMetaReturn {
+        #[allow(missing_docs)]
+        pub derivation: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub masterAccountHash: alloy::sol_types::private::primitives::aliases::U256,
+        #[allow(missing_docs)]
+        pub blockNumber: alloy::sol_types::private::primitives::aliases::U256,
+    }
+    #[allow(
+        non_camel_case_types,
+        non_snake_case,
+        clippy::pub_underscore_fields,
+        clippy::style
+    )]
+    const _: () = {
+        use alloy::sol_types as alloy_sol_types;
+        {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            type UnderlyingSolTuple<'a> = (
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Address,
+            );
+            #[doc(hidden)]
+            type UnderlyingRustTuple<'a> = (
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::Address,
+            );
+            #[cfg(test)]
+            #[allow(dead_code, unreachable_patterns)]
+            fn _type_assertion(_t: alloy_sol_types::private::AssertTypeEq<UnderlyingRustTuple>) {
+                match _t {
+                    alloy_sol_types::private::AssertTypeEq::<
+                        <UnderlyingSolTuple as alloy_sol_types::SolType>::RustType,
+                    >(_) => {}
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<getWalletDerivationWithMetaCall> for UnderlyingRustTuple<'_> {
+                fn from(value: getWalletDerivationWithMetaCall) -> Self {
+                    (value.apiKeyHash, value.walletAddress)
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<UnderlyingRustTuple<'_>> for getWalletDerivationWithMetaCall {
+                fn from(tuple: UnderlyingRustTuple<'_>) -> Self {
+                    Self {
+                        apiKeyHash: tuple.0,
+                        walletAddress: tuple.1,
+                    }
+                }
+            }
+        }
+        {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            type UnderlyingSolTuple<'a> = (
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+            );
+            #[doc(hidden)]
+            type UnderlyingRustTuple<'a> = (
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::primitives::aliases::U256,
+                alloy::sol_types::private::primitives::aliases::U256,
+            );
+            #[cfg(test)]
+            #[allow(dead_code, unreachable_patterns)]
+            fn _type_assertion(_t: alloy_sol_types::private::AssertTypeEq<UnderlyingRustTuple>) {
+                match _t {
+                    alloy_sol_types::private::AssertTypeEq::<
+                        <UnderlyingSolTuple as alloy_sol_types::SolType>::RustType,
+                    >(_) => {}
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<getWalletDerivationWithMetaReturn> for UnderlyingRustTuple<'_> {
+                fn from(value: getWalletDerivationWithMetaReturn) -> Self {
+                    (value.derivation, value.masterAccountHash, value.blockNumber)
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<UnderlyingRustTuple<'_>> for getWalletDerivationWithMetaReturn {
+                fn from(tuple: UnderlyingRustTuple<'_>) -> Self {
+                    Self {
+                        derivation: tuple.0,
+                        masterAccountHash: tuple.1,
+                        blockNumber: tuple.2,
+                    }
+                }
+            }
+        }
+        impl getWalletDerivationWithMetaReturn {
+            fn _tokenize(
+                &self,
+            ) -> <getWalletDerivationWithMetaCall as alloy_sol_types::SolCall>::ReturnToken<'_>
+            {
+                (
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.derivation,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.masterAccountHash,
+                    ),
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.blockNumber,
+                    ),
+                )
+            }
+        }
+        #[automatically_derived]
+        impl alloy_sol_types::SolCall for getWalletDerivationWithMetaCall {
+            type Parameters<'a> = (
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Address,
+            );
+            type Token<'a> = <Self::Parameters<'a> as alloy_sol_types::SolType>::Token<'a>;
+            type Return = getWalletDerivationWithMetaReturn;
+            type ReturnTuple<'a> = (
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+                alloy::sol_types::sol_data::Uint<256>,
+            );
+            type ReturnToken<'a> = <Self::ReturnTuple<'a> as alloy_sol_types::SolType>::Token<'a>;
+            const SIGNATURE: &'static str = "getWalletDerivationWithMeta(uint256,address)";
+            const SELECTOR: [u8; 4] = [187u8, 28u8, 18u8, 247u8];
+            #[inline]
+            fn new<'a>(
+                tuple: <Self::Parameters<'a> as alloy_sol_types::SolType>::RustType,
+            ) -> Self {
+                tuple.into()
+            }
+            #[inline]
+            fn tokenize(&self) -> Self::Token<'_> {
+                (
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.apiKeyHash,
+                    ),
+                    <alloy::sol_types::sol_data::Address as alloy_sol_types::SolType>::tokenize(
+                        &self.walletAddress,
+                    ),
+                )
+            }
+            #[inline]
+            fn tokenize_returns(ret: &Self::Return) -> Self::ReturnToken<'_> {
+                getWalletDerivationWithMetaReturn::_tokenize(ret)
+            }
+            #[inline]
+            fn abi_decode_returns(data: &[u8]) -> alloy_sol_types::Result<Self::Return> {
+                <Self::ReturnTuple<'_> as alloy_sol_types::SolType>::abi_decode_sequence(data)
+                    .map(Into::into)
+            }
+            #[inline]
+            fn abi_decode_returns_validate(data: &[u8]) -> alloy_sol_types::Result<Self::Return> {
+                <Self::ReturnTuple<'_> as alloy_sol_types::SolType>::abi_decode_sequence_validate(
+                    data,
+                )
+                .map(Into::into)
             }
         }
     };
@@ -17553,6 +18764,147 @@ pub mod AccountConfig {
         }
     };
     #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
+    /*Function with signature `resolveToMaster(uint256)` and selector `0x23bfddbd`.
+    ```solidity
+    function resolveToMaster(uint256 apiKeyHash) external view returns (uint256);
+    ```*/
+    #[allow(non_camel_case_types, non_snake_case, clippy::pub_underscore_fields)]
+    #[derive(Clone)]
+    pub struct resolveToMasterCall {
+        #[allow(missing_docs)]
+        pub apiKeyHash: alloy::sol_types::private::primitives::aliases::U256,
+    }
+    #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
+    //Container type for the return parameters of the [`resolveToMaster(uint256)`](resolveToMasterCall) function.
+    #[allow(non_camel_case_types, non_snake_case, clippy::pub_underscore_fields)]
+    #[derive(Clone)]
+    pub struct resolveToMasterReturn {
+        #[allow(missing_docs)]
+        pub _0: alloy::sol_types::private::primitives::aliases::U256,
+    }
+    #[allow(
+        non_camel_case_types,
+        non_snake_case,
+        clippy::pub_underscore_fields,
+        clippy::style
+    )]
+    const _: () = {
+        use alloy::sol_types as alloy_sol_types;
+        {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            type UnderlyingSolTuple<'a> = (alloy::sol_types::sol_data::Uint<256>,);
+            #[doc(hidden)]
+            type UnderlyingRustTuple<'a> = (alloy::sol_types::private::primitives::aliases::U256,);
+            #[cfg(test)]
+            #[allow(dead_code, unreachable_patterns)]
+            fn _type_assertion(_t: alloy_sol_types::private::AssertTypeEq<UnderlyingRustTuple>) {
+                match _t {
+                    alloy_sol_types::private::AssertTypeEq::<
+                        <UnderlyingSolTuple as alloy_sol_types::SolType>::RustType,
+                    >(_) => {}
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<resolveToMasterCall> for UnderlyingRustTuple<'_> {
+                fn from(value: resolveToMasterCall) -> Self {
+                    (value.apiKeyHash,)
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<UnderlyingRustTuple<'_>> for resolveToMasterCall {
+                fn from(tuple: UnderlyingRustTuple<'_>) -> Self {
+                    Self {
+                        apiKeyHash: tuple.0,
+                    }
+                }
+            }
+        }
+        {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            type UnderlyingSolTuple<'a> = (alloy::sol_types::sol_data::Uint<256>,);
+            #[doc(hidden)]
+            type UnderlyingRustTuple<'a> = (alloy::sol_types::private::primitives::aliases::U256,);
+            #[cfg(test)]
+            #[allow(dead_code, unreachable_patterns)]
+            fn _type_assertion(_t: alloy_sol_types::private::AssertTypeEq<UnderlyingRustTuple>) {
+                match _t {
+                    alloy_sol_types::private::AssertTypeEq::<
+                        <UnderlyingSolTuple as alloy_sol_types::SolType>::RustType,
+                    >(_) => {}
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<resolveToMasterReturn> for UnderlyingRustTuple<'_> {
+                fn from(value: resolveToMasterReturn) -> Self {
+                    (value._0,)
+                }
+            }
+            #[automatically_derived]
+            #[doc(hidden)]
+            impl ::core::convert::From<UnderlyingRustTuple<'_>> for resolveToMasterReturn {
+                fn from(tuple: UnderlyingRustTuple<'_>) -> Self {
+                    Self { _0: tuple.0 }
+                }
+            }
+        }
+        #[automatically_derived]
+        impl alloy_sol_types::SolCall for resolveToMasterCall {
+            type Parameters<'a> = (alloy::sol_types::sol_data::Uint<256>,);
+            type Token<'a> = <Self::Parameters<'a> as alloy_sol_types::SolType>::Token<'a>;
+            type Return = alloy::sol_types::private::primitives::aliases::U256;
+            type ReturnTuple<'a> = (alloy::sol_types::sol_data::Uint<256>,);
+            type ReturnToken<'a> = <Self::ReturnTuple<'a> as alloy_sol_types::SolType>::Token<'a>;
+            const SIGNATURE: &'static str = "resolveToMaster(uint256)";
+            const SELECTOR: [u8; 4] = [35u8, 191u8, 221u8, 189u8];
+            #[inline]
+            fn new<'a>(
+                tuple: <Self::Parameters<'a> as alloy_sol_types::SolType>::RustType,
+            ) -> Self {
+                tuple.into()
+            }
+            #[inline]
+            fn tokenize(&self) -> Self::Token<'_> {
+                (
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        &self.apiKeyHash,
+                    ),
+                )
+            }
+            #[inline]
+            fn tokenize_returns(ret: &Self::Return) -> Self::ReturnToken<'_> {
+                (
+                    <alloy::sol_types::sol_data::Uint<256> as alloy_sol_types::SolType>::tokenize(
+                        ret,
+                    ),
+                )
+            }
+            #[inline]
+            fn abi_decode_returns(data: &[u8]) -> alloy_sol_types::Result<Self::Return> {
+                <Self::ReturnTuple<'_> as alloy_sol_types::SolType>::abi_decode_sequence(data).map(
+                    |r| {
+                        let r: resolveToMasterReturn = r.into();
+                        r._0
+                    },
+                )
+            }
+            #[inline]
+            fn abi_decode_returns_validate(data: &[u8]) -> alloy_sol_types::Result<Self::Return> {
+                <Self::ReturnTuple<'_> as alloy_sol_types::SolType>::abi_decode_sequence_validate(
+                    data,
+                )
+                .map(|r| {
+                    let r: resolveToMasterReturn = r.into();
+                    r._0
+                })
+            }
+        }
+    };
+    #[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq, Hash)]
     /*Function with signature `serverTrigger(uint256)` and selector `0x286cf9bb`.
     ```solidity
     function serverTrigger(uint256 value) external;
@@ -19955,11 +21307,17 @@ pub mod AccountConfig {
         #[allow(missing_docs)]
         canExecuteActionAndUseWallet(canExecuteActionAndUseWalletCall),
         #[allow(missing_docs)]
+        canExecuteActionAndUseWalletWithMeta(canExecuteActionAndUseWalletWithMetaCall),
+        #[allow(missing_docs)]
         canExecuteActionFast(canExecuteActionFastCall),
+        #[allow(missing_docs)]
+        canExecuteActionWithMeta(canExecuteActionWithMetaCall),
         #[allow(missing_docs)]
         canUseWalletInAction(canUseWalletInActionCall),
         #[allow(missing_docs)]
         canUseWalletInActionFast(canUseWalletInActionFastCall),
+        #[allow(missing_docs)]
+        canUseWalletInActionWithMeta(canUseWalletInActionWithMetaCall),
         #[allow(missing_docs)]
         configOperator(configOperatorCall),
         #[allow(missing_docs)]
@@ -19979,7 +21337,11 @@ pub mod AccountConfig {
         #[allow(missing_docs)]
         getPricing(getPricingCall),
         #[allow(missing_docs)]
+        getProtectedWalletsWithMeta(getProtectedWalletsWithMetaCall),
+        #[allow(missing_docs)]
         getWalletDerivation(getWalletDerivationCall),
+        #[allow(missing_docs)]
+        getWalletDerivationWithMeta(getWalletDerivationWithMetaCall),
         #[allow(missing_docs)]
         groupIdsForAction(groupIdsForActionCall),
         #[allow(missing_docs)]
@@ -20037,6 +21399,8 @@ pub mod AccountConfig {
         #[allow(missing_docs)]
         requestedApiPayerCount(requestedApiPayerCountCall),
         #[allow(missing_docs)]
+        resolveToMaster(resolveToMasterCall),
+        #[allow(missing_docs)]
         serverTrigger(serverTriggerCall),
         #[allow(missing_docs)]
         setAdminApiPayerAccount(setAdminApiPayerAccountCall),
@@ -20083,6 +21447,7 @@ pub mod AccountConfig {
             [26u8, 26u8, 5u8, 159u8],
             [31u8, 82u8, 170u8, 66u8],
             [34u8, 58u8, 121u8, 98u8],
+            [35u8, 191u8, 221u8, 189u8],
             [37u8, 40u8, 74u8, 193u8],
             [40u8, 108u8, 249u8, 187u8],
             [41u8, 31u8, 241u8, 234u8],
@@ -20095,10 +21460,12 @@ pub mod AccountConfig {
             [56u8, 54u8, 3u8, 254u8],
             [64u8, 180u8, 212u8, 83u8],
             [64u8, 212u8, 65u8, 27u8],
+            [68u8, 15u8, 100u8, 22u8],
             [74u8, 66u8, 196u8, 10u8],
             [77u8, 190u8, 191u8, 229u8],
             [80u8, 64u8, 144u8, 1u8],
             [80u8, 237u8, 91u8, 184u8],
+            [81u8, 201u8, 236u8, 248u8],
             [82u8, 6u8, 120u8, 89u8],
             [93u8, 134u8, 28u8, 114u8],
             [96u8, 102u8, 220u8, 20u8],
@@ -20124,14 +21491,17 @@ pub mod AccountConfig {
             [166u8, 182u8, 182u8, 114u8],
             [174u8, 140u8, 73u8, 165u8],
             [178u8, 2u8, 138u8, 151u8],
+            [179u8, 109u8, 91u8, 119u8],
             [180u8, 53u8, 149u8, 193u8],
             [180u8, 155u8, 139u8, 137u8],
             [184u8, 3u8, 127u8, 254u8],
+            [187u8, 28u8, 18u8, 247u8],
             [192u8, 1u8, 188u8, 121u8],
             [193u8, 47u8, 26u8, 66u8],
             [193u8, 175u8, 248u8, 153u8],
             [197u8, 245u8, 185u8, 132u8],
             [199u8, 4u8, 102u8, 140u8],
+            [199u8, 46u8, 73u8, 31u8],
             [201u8, 23u8, 104u8, 4u8],
             [202u8, 5u8, 88u8, 138u8],
             [203u8, 83u8, 173u8, 38u8],
@@ -20155,6 +21525,7 @@ pub mod AccountConfig {
             ::core::stringify!(transferChainSecuredAccountOwnership),
             ::core::stringify!(addActionToGroup),
             ::core::stringify!(pkpCount),
+            ::core::stringify!(resolveToMaster),
             ::core::stringify!(canUseWalletInAction),
             ::core::stringify!(serverTrigger),
             ::core::stringify!(listWalletsInGroup),
@@ -20167,10 +21538,12 @@ pub mod AccountConfig {
             ::core::stringify!(adminApiPayerAccount),
             ::core::stringify!(debitApiKey),
             ::core::stringify!(removeAction),
+            ::core::stringify!(canUseWalletInActionWithMeta),
             ::core::stringify!(removePkpFromGroup),
             ::core::stringify!(newChainSecuredAccount),
             ::core::stringify!(listPkps),
             ::core::stringify!(getAccountWalletAddress),
+            ::core::stringify!(getProtectedWalletsWithMeta),
             ::core::stringify!(setRequestedApiPayerCount),
             ::core::stringify!(removeActionFromGroup),
             ::core::stringify!(nodeConfigurationKeys),
@@ -20196,14 +21569,17 @@ pub mod AccountConfig {
             ::core::stringify!(updateActionMetadata),
             ::core::stringify!(setApiPayers),
             ::core::stringify!(canExecuteActionAndUseWallet),
+            ::core::stringify!(canExecuteActionWithMeta),
             ::core::stringify!(getPkpOwnerMaster),
             ::core::stringify!(addAction),
             ::core::stringify!(apiPayerCount),
+            ::core::stringify!(getWalletDerivationWithMeta),
             ::core::stringify!(setAdminApiPayerAccount),
             ::core::stringify!(getPricing),
             ::core::stringify!(pricingAt),
             ::core::stringify!(removeUsageApiKey),
             ::core::stringify!(listApiKeys),
+            ::core::stringify!(canExecuteActionAndUseWalletWithMeta),
             ::core::stringify!(listActions),
             ::core::stringify!(setPricing),
             ::core::stringify!(pricingOperator),
@@ -20227,6 +21603,7 @@ pub mod AccountConfig {
             <transferChainSecuredAccountOwnershipCall as alloy_sol_types::SolCall>::SIGNATURE,
             <addActionToGroupCall as alloy_sol_types::SolCall>::SIGNATURE,
             <pkpCountCall as alloy_sol_types::SolCall>::SIGNATURE,
+            <resolveToMasterCall as alloy_sol_types::SolCall>::SIGNATURE,
             <canUseWalletInActionCall as alloy_sol_types::SolCall>::SIGNATURE,
             <serverTriggerCall as alloy_sol_types::SolCall>::SIGNATURE,
             <listWalletsInGroupCall as alloy_sol_types::SolCall>::SIGNATURE,
@@ -20239,10 +21616,12 @@ pub mod AccountConfig {
             <adminApiPayerAccountCall as alloy_sol_types::SolCall>::SIGNATURE,
             <debitApiKeyCall as alloy_sol_types::SolCall>::SIGNATURE,
             <removeActionCall as alloy_sol_types::SolCall>::SIGNATURE,
+            <canUseWalletInActionWithMetaCall as alloy_sol_types::SolCall>::SIGNATURE,
             <removePkpFromGroupCall as alloy_sol_types::SolCall>::SIGNATURE,
             <newChainSecuredAccountCall as alloy_sol_types::SolCall>::SIGNATURE,
             <listPkpsCall as alloy_sol_types::SolCall>::SIGNATURE,
             <getAccountWalletAddressCall as alloy_sol_types::SolCall>::SIGNATURE,
+            <getProtectedWalletsWithMetaCall as alloy_sol_types::SolCall>::SIGNATURE,
             <setRequestedApiPayerCountCall as alloy_sol_types::SolCall>::SIGNATURE,
             <removeActionFromGroupCall as alloy_sol_types::SolCall>::SIGNATURE,
             <nodeConfigurationKeysCall as alloy_sol_types::SolCall>::SIGNATURE,
@@ -20268,14 +21647,17 @@ pub mod AccountConfig {
             <updateActionMetadataCall as alloy_sol_types::SolCall>::SIGNATURE,
             <setApiPayersCall as alloy_sol_types::SolCall>::SIGNATURE,
             <canExecuteActionAndUseWalletCall as alloy_sol_types::SolCall>::SIGNATURE,
+            <canExecuteActionWithMetaCall as alloy_sol_types::SolCall>::SIGNATURE,
             <getPkpOwnerMasterCall as alloy_sol_types::SolCall>::SIGNATURE,
             <addActionCall as alloy_sol_types::SolCall>::SIGNATURE,
             <apiPayerCountCall as alloy_sol_types::SolCall>::SIGNATURE,
+            <getWalletDerivationWithMetaCall as alloy_sol_types::SolCall>::SIGNATURE,
             <setAdminApiPayerAccountCall as alloy_sol_types::SolCall>::SIGNATURE,
             <getPricingCall as alloy_sol_types::SolCall>::SIGNATURE,
             <pricingAtCall as alloy_sol_types::SolCall>::SIGNATURE,
             <removeUsageApiKeyCall as alloy_sol_types::SolCall>::SIGNATURE,
             <listApiKeysCall as alloy_sol_types::SolCall>::SIGNATURE,
+            <canExecuteActionAndUseWalletWithMetaCall as alloy_sol_types::SolCall>::SIGNATURE,
             <listActionsCall as alloy_sol_types::SolCall>::SIGNATURE,
             <setPricingCall as alloy_sol_types::SolCall>::SIGNATURE,
             <pricingOperatorCall as alloy_sol_types::SolCall>::SIGNATURE,
@@ -20312,7 +21694,7 @@ pub mod AccountConfig {
     impl alloy_sol_types::SolInterface for AccountConfigCalls {
         const NAME: &'static str = "AccountConfigCalls";
         const MIN_DATA_LENGTH: usize = 0usize;
-        const COUNT: usize = 69usize;
+        const COUNT: usize = 75usize;
         #[inline]
         fn selector(&self) -> [u8; 4] {
             match self {
@@ -20341,14 +21723,23 @@ pub mod AccountConfig {
                 Self::canExecuteActionAndUseWallet(_) => {
                     <canExecuteActionAndUseWalletCall as alloy_sol_types::SolCall>::SELECTOR
                 }
+                Self::canExecuteActionAndUseWalletWithMeta(_) => {
+                    <canExecuteActionAndUseWalletWithMetaCall as alloy_sol_types::SolCall>::SELECTOR
+                }
                 Self::canExecuteActionFast(_) => {
                     <canExecuteActionFastCall as alloy_sol_types::SolCall>::SELECTOR
+                }
+                Self::canExecuteActionWithMeta(_) => {
+                    <canExecuteActionWithMetaCall as alloy_sol_types::SolCall>::SELECTOR
                 }
                 Self::canUseWalletInAction(_) => {
                     <canUseWalletInActionCall as alloy_sol_types::SolCall>::SELECTOR
                 }
                 Self::canUseWalletInActionFast(_) => {
                     <canUseWalletInActionFastCall as alloy_sol_types::SolCall>::SELECTOR
+                }
+                Self::canUseWalletInActionWithMeta(_) => {
+                    <canUseWalletInActionWithMetaCall as alloy_sol_types::SolCall>::SELECTOR
                 }
                 Self::configOperator(_) => {
                     <configOperatorCall as alloy_sol_types::SolCall>::SELECTOR
@@ -20371,8 +21762,14 @@ pub mod AccountConfig {
                     <getPkpOwnerMasterCall as alloy_sol_types::SolCall>::SELECTOR
                 }
                 Self::getPricing(_) => <getPricingCall as alloy_sol_types::SolCall>::SELECTOR,
+                Self::getProtectedWalletsWithMeta(_) => {
+                    <getProtectedWalletsWithMetaCall as alloy_sol_types::SolCall>::SELECTOR
+                }
                 Self::getWalletDerivation(_) => {
                     <getWalletDerivationCall as alloy_sol_types::SolCall>::SELECTOR
+                }
+                Self::getWalletDerivationWithMeta(_) => {
+                    <getWalletDerivationWithMetaCall as alloy_sol_types::SolCall>::SELECTOR
                 }
                 Self::groupIdsForAction(_) => {
                     <groupIdsForActionCall as alloy_sol_types::SolCall>::SELECTOR
@@ -20439,6 +21836,9 @@ pub mod AccountConfig {
                 }
                 Self::requestedApiPayerCount(_) => {
                     <requestedApiPayerCountCall as alloy_sol_types::SolCall>::SELECTOR
+                }
+                Self::resolveToMaster(_) => {
+                    <resolveToMasterCall as alloy_sol_types::SolCall>::SELECTOR
                 }
                 Self::serverTrigger(_) => <serverTriggerCall as alloy_sol_types::SolCall>::SELECTOR,
                 Self::setAdminApiPayerAccount(_) => {
@@ -20570,6 +21970,13 @@ pub mod AccountConfig {
                     pkpCount
                 },
                 {
+                    fn resolveToMaster(data: &[u8]) -> alloy_sol_types::Result<AccountConfigCalls> {
+                        <resolveToMasterCall as alloy_sol_types::SolCall>::abi_decode_raw(data)
+                            .map(AccountConfigCalls::resolveToMaster)
+                    }
+                    resolveToMaster
+                },
+                {
                     fn canUseWalletInAction(
                         data: &[u8],
                     ) -> alloy_sol_types::Result<AccountConfigCalls> {
@@ -20666,6 +22073,17 @@ pub mod AccountConfig {
                     removeAction
                 },
                 {
+                    fn canUseWalletInActionWithMeta(
+                        data: &[u8],
+                    ) -> alloy_sol_types::Result<AccountConfigCalls> {
+                        <canUseWalletInActionWithMetaCall as alloy_sol_types::SolCall>::abi_decode_raw(
+                                data,
+                            )
+                            .map(AccountConfigCalls::canUseWalletInActionWithMeta)
+                    }
+                    canUseWalletInActionWithMeta
+                },
+                {
                     fn removePkpFromGroup(
                         data: &[u8],
                     ) -> alloy_sol_types::Result<AccountConfigCalls> {
@@ -20702,6 +22120,17 @@ pub mod AccountConfig {
                         .map(AccountConfigCalls::getAccountWalletAddress)
                     }
                     getAccountWalletAddress
+                },
+                {
+                    fn getProtectedWalletsWithMeta(
+                        data: &[u8],
+                    ) -> alloy_sol_types::Result<AccountConfigCalls> {
+                        <getProtectedWalletsWithMetaCall as alloy_sol_types::SolCall>::abi_decode_raw(
+                                data,
+                            )
+                            .map(AccountConfigCalls::getProtectedWalletsWithMeta)
+                    }
+                    getProtectedWalletsWithMeta
                 },
                 {
                     fn setRequestedApiPayerCount(
@@ -20937,6 +22366,17 @@ pub mod AccountConfig {
                     canExecuteActionAndUseWallet
                 },
                 {
+                    fn canExecuteActionWithMeta(
+                        data: &[u8],
+                    ) -> alloy_sol_types::Result<AccountConfigCalls> {
+                        <canExecuteActionWithMetaCall as alloy_sol_types::SolCall>::abi_decode_raw(
+                            data,
+                        )
+                        .map(AccountConfigCalls::canExecuteActionWithMeta)
+                    }
+                    canExecuteActionWithMeta
+                },
+                {
                     fn getPkpOwnerMaster(
                         data: &[u8],
                     ) -> alloy_sol_types::Result<AccountConfigCalls> {
@@ -20958,6 +22398,17 @@ pub mod AccountConfig {
                             .map(AccountConfigCalls::apiPayerCount)
                     }
                     apiPayerCount
+                },
+                {
+                    fn getWalletDerivationWithMeta(
+                        data: &[u8],
+                    ) -> alloy_sol_types::Result<AccountConfigCalls> {
+                        <getWalletDerivationWithMetaCall as alloy_sol_types::SolCall>::abi_decode_raw(
+                                data,
+                            )
+                            .map(AccountConfigCalls::getWalletDerivationWithMeta)
+                    }
+                    getWalletDerivationWithMeta
                 },
                 {
                     fn setAdminApiPayerAccount(
@@ -20999,6 +22450,19 @@ pub mod AccountConfig {
                             .map(AccountConfigCalls::listApiKeys)
                     }
                     listApiKeys
+                },
+                {
+                    fn canExecuteActionAndUseWalletWithMeta(
+                        data: &[u8],
+                    ) -> alloy_sol_types::Result<AccountConfigCalls> {
+                        <canExecuteActionAndUseWalletWithMetaCall as alloy_sol_types::SolCall>::abi_decode_raw(
+                                data,
+                            )
+                            .map(
+                                AccountConfigCalls::canExecuteActionAndUseWalletWithMeta,
+                            )
+                    }
+                    canExecuteActionAndUseWalletWithMeta
                 },
                 {
                     fn listActions(data: &[u8]) -> alloy_sol_types::Result<AccountConfigCalls> {
@@ -21204,6 +22668,15 @@ pub mod AccountConfig {
                     pkpCount
                 },
                 {
+                    fn resolveToMaster(data: &[u8]) -> alloy_sol_types::Result<AccountConfigCalls> {
+                        <resolveToMasterCall as alloy_sol_types::SolCall>::abi_decode_raw_validate(
+                            data,
+                        )
+                        .map(AccountConfigCalls::resolveToMaster)
+                    }
+                    resolveToMaster
+                },
+                {
                     fn canUseWalletInAction(
                         data: &[u8],
                     ) -> alloy_sol_types::Result<AccountConfigCalls> {
@@ -21316,6 +22789,17 @@ pub mod AccountConfig {
                     removeAction
                 },
                 {
+                    fn canUseWalletInActionWithMeta(
+                        data: &[u8],
+                    ) -> alloy_sol_types::Result<AccountConfigCalls> {
+                        <canUseWalletInActionWithMetaCall as alloy_sol_types::SolCall>::abi_decode_raw_validate(
+                                data,
+                            )
+                            .map(AccountConfigCalls::canUseWalletInActionWithMeta)
+                    }
+                    canUseWalletInActionWithMeta
+                },
+                {
                     fn removePkpFromGroup(
                         data: &[u8],
                     ) -> alloy_sol_types::Result<AccountConfigCalls> {
@@ -21354,6 +22838,17 @@ pub mod AccountConfig {
                             .map(AccountConfigCalls::getAccountWalletAddress)
                     }
                     getAccountWalletAddress
+                },
+                {
+                    fn getProtectedWalletsWithMeta(
+                        data: &[u8],
+                    ) -> alloy_sol_types::Result<AccountConfigCalls> {
+                        <getProtectedWalletsWithMetaCall as alloy_sol_types::SolCall>::abi_decode_raw_validate(
+                                data,
+                            )
+                            .map(AccountConfigCalls::getProtectedWalletsWithMeta)
+                    }
+                    getProtectedWalletsWithMeta
                 },
                 {
                     fn setRequestedApiPayerCount(
@@ -21609,6 +23104,17 @@ pub mod AccountConfig {
                     canExecuteActionAndUseWallet
                 },
                 {
+                    fn canExecuteActionWithMeta(
+                        data: &[u8],
+                    ) -> alloy_sol_types::Result<AccountConfigCalls> {
+                        <canExecuteActionWithMetaCall as alloy_sol_types::SolCall>::abi_decode_raw_validate(
+                                data,
+                            )
+                            .map(AccountConfigCalls::canExecuteActionWithMeta)
+                    }
+                    canExecuteActionWithMeta
+                },
+                {
                     fn getPkpOwnerMaster(
                         data: &[u8],
                     ) -> alloy_sol_types::Result<AccountConfigCalls> {
@@ -21634,6 +23140,17 @@ pub mod AccountConfig {
                         .map(AccountConfigCalls::apiPayerCount)
                     }
                     apiPayerCount
+                },
+                {
+                    fn getWalletDerivationWithMeta(
+                        data: &[u8],
+                    ) -> alloy_sol_types::Result<AccountConfigCalls> {
+                        <getWalletDerivationWithMetaCall as alloy_sol_types::SolCall>::abi_decode_raw_validate(
+                                data,
+                            )
+                            .map(AccountConfigCalls::getWalletDerivationWithMeta)
+                    }
+                    getWalletDerivationWithMeta
                 },
                 {
                     fn setAdminApiPayerAccount(
@@ -21677,6 +23194,19 @@ pub mod AccountConfig {
                             .map(AccountConfigCalls::listApiKeys)
                     }
                     listApiKeys
+                },
+                {
+                    fn canExecuteActionAndUseWalletWithMeta(
+                        data: &[u8],
+                    ) -> alloy_sol_types::Result<AccountConfigCalls> {
+                        <canExecuteActionAndUseWalletWithMetaCall as alloy_sol_types::SolCall>::abi_decode_raw_validate(
+                                data,
+                            )
+                            .map(
+                                AccountConfigCalls::canExecuteActionAndUseWalletWithMeta,
+                            )
+                    }
+                    canExecuteActionAndUseWalletWithMeta
                 },
                 {
                     fn listActions(data: &[u8]) -> alloy_sol_types::Result<AccountConfigCalls> {
@@ -21865,8 +23395,18 @@ pub mod AccountConfig {
                         inner,
                     )
                 }
+                Self::canExecuteActionAndUseWalletWithMeta(inner) => {
+                    <canExecuteActionAndUseWalletWithMetaCall as alloy_sol_types::SolCall>::abi_encoded_size(
+                        inner,
+                    )
+                }
                 Self::canExecuteActionFast(inner) => {
                     <canExecuteActionFastCall as alloy_sol_types::SolCall>::abi_encoded_size(
+                        inner,
+                    )
+                }
+                Self::canExecuteActionWithMeta(inner) => {
+                    <canExecuteActionWithMetaCall as alloy_sol_types::SolCall>::abi_encoded_size(
                         inner,
                     )
                 }
@@ -21877,6 +23417,11 @@ pub mod AccountConfig {
                 }
                 Self::canUseWalletInActionFast(inner) => {
                     <canUseWalletInActionFastCall as alloy_sol_types::SolCall>::abi_encoded_size(
+                        inner,
+                    )
+                }
+                Self::canUseWalletInActionWithMeta(inner) => {
+                    <canUseWalletInActionWithMetaCall as alloy_sol_types::SolCall>::abi_encoded_size(
                         inner,
                     )
                 }
@@ -21923,8 +23468,18 @@ pub mod AccountConfig {
                 Self::getPricing(inner) => {
                     <getPricingCall as alloy_sol_types::SolCall>::abi_encoded_size(inner)
                 }
+                Self::getProtectedWalletsWithMeta(inner) => {
+                    <getProtectedWalletsWithMetaCall as alloy_sol_types::SolCall>::abi_encoded_size(
+                        inner,
+                    )
+                }
                 Self::getWalletDerivation(inner) => {
                     <getWalletDerivationCall as alloy_sol_types::SolCall>::abi_encoded_size(
+                        inner,
+                    )
+                }
+                Self::getWalletDerivationWithMeta(inner) => {
+                    <getWalletDerivationWithMetaCall as alloy_sol_types::SolCall>::abi_encoded_size(
                         inner,
                     )
                 }
@@ -22055,6 +23610,11 @@ pub mod AccountConfig {
                 }
                 Self::requestedApiPayerCount(inner) => {
                     <requestedApiPayerCountCall as alloy_sol_types::SolCall>::abi_encoded_size(
+                        inner,
+                    )
+                }
+                Self::resolveToMaster(inner) => {
+                    <resolveToMasterCall as alloy_sol_types::SolCall>::abi_encoded_size(
                         inner,
                     )
                 }
@@ -22214,8 +23774,20 @@ pub mod AccountConfig {
                         out,
                     )
                 }
+                Self::canExecuteActionAndUseWalletWithMeta(inner) => {
+                    <canExecuteActionAndUseWalletWithMetaCall as alloy_sol_types::SolCall>::abi_encode_raw(
+                        inner,
+                        out,
+                    )
+                }
                 Self::canExecuteActionFast(inner) => {
                     <canExecuteActionFastCall as alloy_sol_types::SolCall>::abi_encode_raw(
+                        inner,
+                        out,
+                    )
+                }
+                Self::canExecuteActionWithMeta(inner) => {
+                    <canExecuteActionWithMetaCall as alloy_sol_types::SolCall>::abi_encode_raw(
                         inner,
                         out,
                     )
@@ -22228,6 +23800,12 @@ pub mod AccountConfig {
                 }
                 Self::canUseWalletInActionFast(inner) => {
                     <canUseWalletInActionFastCall as alloy_sol_types::SolCall>::abi_encode_raw(
+                        inner,
+                        out,
+                    )
+                }
+                Self::canUseWalletInActionWithMeta(inner) => {
+                    <canUseWalletInActionWithMetaCall as alloy_sol_types::SolCall>::abi_encode_raw(
                         inner,
                         out,
                     )
@@ -22286,8 +23864,20 @@ pub mod AccountConfig {
                         out,
                     )
                 }
+                Self::getProtectedWalletsWithMeta(inner) => {
+                    <getProtectedWalletsWithMetaCall as alloy_sol_types::SolCall>::abi_encode_raw(
+                        inner,
+                        out,
+                    )
+                }
                 Self::getWalletDerivation(inner) => {
                     <getWalletDerivationCall as alloy_sol_types::SolCall>::abi_encode_raw(
+                        inner,
+                        out,
+                    )
+                }
+                Self::getWalletDerivationWithMeta(inner) => {
+                    <getWalletDerivationWithMetaCall as alloy_sol_types::SolCall>::abi_encode_raw(
                         inner,
                         out,
                     )
@@ -22456,6 +24046,12 @@ pub mod AccountConfig {
                 }
                 Self::requestedApiPayerCount(inner) => {
                     <requestedApiPayerCountCall as alloy_sol_types::SolCall>::abi_encode_raw(
+                        inner,
+                        out,
+                    )
+                }
+                Self::resolveToMaster(inner) => {
+                    <resolveToMasterCall as alloy_sol_types::SolCall>::abi_encode_raw(
                         inner,
                         out,
                     )
@@ -24398,6 +25994,20 @@ pub mod AccountConfig {
                 walletAddress,
             })
         }
+        //Creates a new call builder for the [`canExecuteActionAndUseWalletWithMeta`] function.
+        pub fn canExecuteActionAndUseWalletWithMeta(
+            &self,
+            apiKeyHash: alloy::sol_types::private::primitives::aliases::U256,
+            cidHash: alloy::sol_types::private::primitives::aliases::U256,
+            walletAddress: alloy::sol_types::private::Address,
+        ) -> alloy_contract::SolCallBuilder<&P, canExecuteActionAndUseWalletWithMetaCall, N>
+        {
+            self.call_builder(&canExecuteActionAndUseWalletWithMetaCall {
+                apiKeyHash,
+                cidHash,
+                walletAddress,
+            })
+        }
         //Creates a new call builder for the [`canExecuteActionFast`] function.
         pub fn canExecuteActionFast(
             &self,
@@ -24405,6 +26015,17 @@ pub mod AccountConfig {
             cidHash: alloy::sol_types::private::primitives::aliases::U256,
         ) -> alloy_contract::SolCallBuilder<&P, canExecuteActionFastCall, N> {
             self.call_builder(&canExecuteActionFastCall {
+                apiKeyHash,
+                cidHash,
+            })
+        }
+        //Creates a new call builder for the [`canExecuteActionWithMeta`] function.
+        pub fn canExecuteActionWithMeta(
+            &self,
+            apiKeyHash: alloy::sol_types::private::primitives::aliases::U256,
+            cidHash: alloy::sol_types::private::primitives::aliases::U256,
+        ) -> alloy_contract::SolCallBuilder<&P, canExecuteActionWithMetaCall, N> {
+            self.call_builder(&canExecuteActionWithMetaCall {
                 apiKeyHash,
                 cidHash,
             })
@@ -24430,6 +26051,19 @@ pub mod AccountConfig {
             walletAddress: alloy::sol_types::private::Address,
         ) -> alloy_contract::SolCallBuilder<&P, canUseWalletInActionFastCall, N> {
             self.call_builder(&canUseWalletInActionFastCall {
+                apiKeyHash,
+                cidHash,
+                walletAddress,
+            })
+        }
+        //Creates a new call builder for the [`canUseWalletInActionWithMeta`] function.
+        pub fn canUseWalletInActionWithMeta(
+            &self,
+            apiKeyHash: alloy::sol_types::private::primitives::aliases::U256,
+            cidHash: alloy::sol_types::private::primitives::aliases::U256,
+            walletAddress: alloy::sol_types::private::Address,
+        ) -> alloy_contract::SolCallBuilder<&P, canUseWalletInActionWithMetaCall, N> {
+            self.call_builder(&canUseWalletInActionWithMetaCall {
                 apiKeyHash,
                 cidHash,
                 walletAddress,
@@ -24501,6 +26135,13 @@ pub mod AccountConfig {
         ) -> alloy_contract::SolCallBuilder<&P, getPricingCall, N> {
             self.call_builder(&getPricingCall { pricingItemId })
         }
+        //Creates a new call builder for the [`getProtectedWalletsWithMeta`] function.
+        pub fn getProtectedWalletsWithMeta(
+            &self,
+            apiKeyHash: alloy::sol_types::private::primitives::aliases::U256,
+        ) -> alloy_contract::SolCallBuilder<&P, getProtectedWalletsWithMetaCall, N> {
+            self.call_builder(&getProtectedWalletsWithMetaCall { apiKeyHash })
+        }
         //Creates a new call builder for the [`getWalletDerivation`] function.
         pub fn getWalletDerivation(
             &self,
@@ -24508,6 +26149,17 @@ pub mod AccountConfig {
             walletAddress: alloy::sol_types::private::Address,
         ) -> alloy_contract::SolCallBuilder<&P, getWalletDerivationCall, N> {
             self.call_builder(&getWalletDerivationCall {
+                apiKeyHash,
+                walletAddress,
+            })
+        }
+        //Creates a new call builder for the [`getWalletDerivationWithMeta`] function.
+        pub fn getWalletDerivationWithMeta(
+            &self,
+            apiKeyHash: alloy::sol_types::private::primitives::aliases::U256,
+            walletAddress: alloy::sol_types::private::Address,
+        ) -> alloy_contract::SolCallBuilder<&P, getWalletDerivationWithMetaCall, N> {
+            self.call_builder(&getWalletDerivationWithMetaCall {
                 apiKeyHash,
                 walletAddress,
             })
@@ -24802,6 +26454,13 @@ pub mod AccountConfig {
             &self,
         ) -> alloy_contract::SolCallBuilder<&P, requestedApiPayerCountCall, N> {
             self.call_builder(&requestedApiPayerCountCall)
+        }
+        //Creates a new call builder for the [`resolveToMaster`] function.
+        pub fn resolveToMaster(
+            &self,
+            apiKeyHash: alloy::sol_types::private::primitives::aliases::U256,
+        ) -> alloy_contract::SolCallBuilder<&P, resolveToMasterCall, N> {
+            self.call_builder(&resolveToMasterCall { apiKeyHash })
         }
         //Creates a new call builder for the [`serverTrigger`] function.
         pub fn serverTrigger(

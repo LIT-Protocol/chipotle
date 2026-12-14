@@ -79,6 +79,12 @@ impl ChipotleClient {
             })?;
 
         let status = response.status();
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
         let text = response.text().await.map_err(|e| ChipotleError {
             message: format!("chipotle response read failed: {e}"),
             transient: true,
@@ -95,7 +101,10 @@ impl ChipotleClient {
             target: "chipotle",
             url = %url,
             status = %status,
-            body_preview = %text.chars().take(256).collect::<String>(),
+            // Never log the body: an error response repeats whatever the
+            // action threw, which may include secrets.
+            request_id = %request_id,
+            body_len = text.len(),
             "lit action failed"
         );
         Err(ChipotleError {
@@ -143,6 +152,85 @@ mod tests {
                 "js_params": { "event": { "hello": "world" } }
             })
         );
+    }
+
+    /// Collects every field of every log event emitted on the current thread.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<String>>);
+
+    impl tracing::field::Visit for CapturedLogs {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = writeln!(self.0.lock().unwrap(), "{}={value:?}", field.name());
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedLogs {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            event.record(&mut self.clone());
+        }
+    }
+
+    /// Serve one HTTP response on a local port and return its base URL.
+    async fn serve_once(response: String) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            // Read the request up to the end of its (small JSON) body.
+            while !request.ends_with(b"}") {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        base_url
+    }
+
+    /// A failed action's response body repeats what the action threw. It goes
+    /// to the run record, never to the service log.
+    #[tokio::test]
+    async fn failed_action_response_body_is_not_logged() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        const CANARY: &str = "THROWN-CANARY-5e1d";
+        let body = format!("\"Internal server error.: Uncaught Error: bad token {CANARY}\"");
+        let base_url = serve_once(format!(
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\n\
+             x-request-id: req-1234\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+
+        let logs = CapturedLogs::default();
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+        let err = ChipotleClient::new(base_url)
+            .execute_lit_action("usage-key", "1".to_string(), json!({}))
+            .await
+            .expect_err("a 500 is an error");
+        drop(guard);
+
+        // The run record still gets the full response.
+        assert!(err.response.unwrap().to_string().contains(CANARY));
+
+        let logs = logs.0.lock().unwrap().clone();
+        assert!(logs.contains("message=lit action failed"), "{logs}");
+        assert!(logs.contains("request_id=req-1234"), "{logs}");
+        assert!(logs.contains(&format!("body_len={}", body.len())), "{logs}");
+        assert!(!logs.contains(CANARY), "{logs}");
     }
 
     #[test]

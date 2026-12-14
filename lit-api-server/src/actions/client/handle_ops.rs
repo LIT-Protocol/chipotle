@@ -11,7 +11,9 @@ use super::models::ExecutionState;
 const BILLING_FLUSH_INTERVAL_SECS: u64 = 5;
 
 impl Client {
-    #[instrument(level = "debug", skip(self, op), err)]
+    // NOTE: `err` intentionally omitted. An op's error can repeat arguments
+    // the action passed, and it is returned to the action, not logged.
+    #[instrument(level = "debug", skip_all, fields(call_depth = call_depth))]
     pub async fn handle_op(
         &mut self,
         op: UnionResponse,
