@@ -107,7 +107,7 @@ library DiamondDeploy {
     }
 
     function viewsSelectors() internal pure returns (bytes4[] memory s) {
-        s = new bytes4[](37);
+        s = new bytes4[](43);
         s[0] = ViewsFacet.adminApiPayerAccount.selector;
         s[1] = ViewsFacet.api_payers.selector;
         s[2] = ViewsFacet.pricingOperator.selector;
@@ -145,6 +145,12 @@ library DiamondDeploy {
         s[34] = ViewsFacet.getPkpOwnerMaster.selector;
         s[35] = ViewsFacet.getPathOwnerMaster.selector;
         s[36] = ViewsFacet.isAccountManaged.selector;
+        s[37] = ViewsFacet.resolveToMaster.selector;
+        s[38] = ViewsFacet.getProtectedWalletsWithMeta.selector;
+        s[39] = ViewsFacet.getWalletDerivationWithMeta.selector;
+        s[40] = ViewsFacet.canExecuteActionWithMeta.selector;
+        s[41] = ViewsFacet.canUseWalletInActionWithMeta.selector;
+        s[42] = ViewsFacet.canExecuteActionAndUseWalletWithMeta.selector;
     }
 
     function writesSelectors() internal pure returns (bytes4[] memory s) {

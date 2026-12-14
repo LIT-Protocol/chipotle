@@ -1,11 +1,13 @@
 //! Exercise the real operation dispatcher and shared permission cache without
 //! a chain or TEE. Grants reach the (deliberately uninitialized) derivation
 //! client; denials must stop at authorization instead. No key is released.
-use alloy::primitives::Address;
+use alloy::primitives::{Address, U256};
 use lit_actions_grpc::proto::{
     AesDecryptRequest, AesEncryptRequest, GetPrivateKeyRequest, UnionResponse,
 };
-use lit_api_server::accounts::blockchain_cache::{self, CachedPermission, GrantDeadline};
+use lit_api_server::accounts::blockchain_cache::{
+    self, CachedMeta, CachedPermission, GrantDeadline, UseWalletKey,
+};
 use lit_api_server::actions::client::{Client, ClientBuilder};
 use lit_api_server::utils::parse_with_hash::{api_key_hash, ipfs_cid_to_u256};
 
@@ -23,7 +25,7 @@ fn client(api_key: &str) -> Client {
         .unwrap()
 }
 
-fn cache_key(api_key: &str) -> String {
+fn cache_key(api_key: &str) -> UseWalletKey {
     blockchain_cache::get().unwrap().use_wallet_key(
         api_key_hash(api_key),
         ipfs_cid_to_u256(CID).unwrap(),
@@ -32,12 +34,32 @@ fn cache_key(api_key: &str) -> String {
 }
 
 async fn store(api_key: &str, permitted: bool) {
-    blockchain_cache::get()
-        .unwrap()
+    let key_hash = api_key_hash(api_key);
+    store_for_master(api_key, key_hash, permitted).await;
+}
+
+async fn store_for_master(api_key: &str, master_hash: U256, permitted: bool) {
+    let cache = blockchain_cache::get().unwrap();
+    let key = cache_key(api_key);
+    let master_gen = if master_hash == key.api_key_hash {
+        key.key_gen
+    } else {
+        key.master_gen
+    };
+    cache
         .use_wallet_cache()
         .insert(
-            cache_key(api_key),
-            CachedPermission::new(permitted, GrantDeadline::Never),
+            key,
+            CachedPermission::with_meta(
+                permitted,
+                GrantDeadline::Never,
+                CachedMeta {
+                    key_gen: key.key_gen,
+                    master_hash,
+                    master_gen,
+                    global_epoch: key.global_epoch,
+                },
+            ),
         )
         .await;
 }
@@ -166,8 +188,46 @@ async fn late_old_generation_fill_cannot_authorize_next_operation() {
     blockchain_cache::get()
         .unwrap()
         .use_wallet_cache()
-        .insert(old_key, CachedPermission::new(true, GrantDeadline::Never))
+        .insert(
+            old_key,
+            CachedPermission::with_meta(
+                true,
+                GrantDeadline::Never,
+                CachedMeta {
+                    key_gen: old_key.key_gen,
+                    master_hash: api_key_hash(api_key),
+                    master_gen: old_key.master_gen,
+                    global_epoch: old_key.global_epoch,
+                },
+            ),
+        )
         .await;
     assert_eq!(op_error(&mut execution, key_op()).await, DENIED);
     assert_reaches_derivation(&mut other_execution, key_op()).await;
+}
+
+#[tokio::test]
+async fn master_account_invalidation_stops_usage_key_ops_through_dispatcher() {
+    let usage_key = "issue-135-usage-key";
+    let unrelated_key = "issue-135-unrelated-key";
+    let master_hash = api_key_hash("issue-135-master-account");
+    let other_master = api_key_hash("issue-135-other-master");
+
+    let mut usage_exec = client(usage_key);
+    let mut unrelated_exec = client(unrelated_key);
+
+    // Seed warm grants for a usage key under `master_hash` and an unrelated key
+    // under `other_master`, without needing `key_to_master` pre-populated (the
+    // embedded `CachedMeta.master_hash` must still enforce master invalidation).
+    store_for_master(usage_key, master_hash, true).await;
+    store_for_master(unrelated_key, other_master, true).await;
+    assert_reaches_derivation(&mut usage_exec, key_op()).await;
+    assert_reaches_derivation(&mut unrelated_exec, key_op()).await;
+
+    // Account-wide O(1) invalidation on the master hash forces the usage key to
+    // miss (reaching the uninitialized RPC client) while leaving the unrelated
+    // account warm.
+    blockchain_cache::invalidate_for_account_hash(master_hash);
+    assert_eq!(op_error(&mut usage_exec, key_op()).await, NO_CLIENT);
+    assert_reaches_derivation(&mut unrelated_exec, key_op()).await;
 }

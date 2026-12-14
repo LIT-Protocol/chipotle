@@ -480,6 +480,9 @@ pub(crate) async fn send_execution_result(
                 error!("{status:#}");
                 Err(status.clone())
             } else {
+                // The error text is written by the action and may hold
+                // caller secrets: it goes to the caller, never to the log.
+                debug!("action failed; error text returned to the caller only");
                 Ok(ExecutionResult {
                     success: false,
                     error: format_error(&err),

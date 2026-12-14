@@ -23,6 +23,12 @@
 //!    survivors — hyper connects to exactly those, with no second resolution,
 //!    so there is no resolve-then-reconnect TOCTOU gap.
 //!
+//! Raw sockets (`Deno.connect`, `node:net`, TLS, UDP, QUIC) never use that
+//! resolver. Deno resolves the name itself and re-checks the resolved address
+//! against the deny list, so for them the deny list is the *only* filter and
+//! must cover every spelling of an internal address — including the IPv6 forms
+//! that carry an IPv4 destination (see [`deny_net_ipv6_subnets`]).
+//!
 //! The `proxiedFetch` op has its own (reqwest-based) egress surface; both paths
 //! classify "internal" via [`lit_actions_ext::egress::is_forbidden_ip`] so they
 //! can never drift.
@@ -58,16 +64,17 @@ use lit_actions_ext::egress::{egress_allowlist, is_forbidden_ip};
 /// IMDSv6 metadata address) that would otherwise bypass both this string list
 /// and the resolver's [`is_forbidden_ip`] (literal IPs never hit the resolver).
 pub(crate) const DENY_NET: &[&str] = &[
-    "0.0.0.0/8",      // "this host on this network" (RFC 1122)
-    "10.0.0.0/8",     // RFC1918 private
-    "100.64.0.0/10",  // CGNAT / shared address space (RFC 6598)
-    "127.0.0.0/8",    // IPv4 loopback
-    "169.254.0.0/16", // link-local, incl. cloud metadata 169.254.169.254
-    "172.16.0.0/12",  // RFC1918 private
-    "192.168.0.0/16", // RFC1918 private
-    "198.18.0.0/15",  // benchmarking (RFC 2544)
-    "[::]",           // IPv6 unspecified
-    "[::1]",          // IPv6 loopback
+    "0.0.0.0/8",          // "this host on this network" (RFC 1122)
+    "10.0.0.0/8",         // RFC1918 private
+    "100.64.0.0/10",      // CGNAT / shared address space (RFC 6598)
+    "127.0.0.0/8",        // IPv4 loopback
+    "169.254.0.0/16",     // link-local, incl. cloud metadata 169.254.169.254
+    "172.16.0.0/12",      // RFC1918 private
+    "192.168.0.0/16",     // RFC1918 private
+    "198.18.0.0/15",      // benchmarking (RFC 2544)
+    "255.255.255.255/32", // limited broadcast
+    "[::]",               // IPv6 unspecified
+    "[::1]",              // IPv6 loopback
 ];
 
 /// The `deny_net` list actually handed to Deno's permission engine: [`DENY_NET`]
@@ -97,9 +104,52 @@ pub(crate) fn effective_deny_net() -> Vec<String> {
 /// deny descriptors directly. Kept in lockstep with the IPv6 ranges enforced on
 /// the resolver path by `is_forbidden_ipv6` in `lit-actions-ext` (F-01).
 pub(crate) const DENY_NET_IPV6_SUBNETS: &[&str] = &[
-    "fc00::/7",  // unique-local (ULA), incl. fd00:ec2::254 (AWS IMDSv6 metadata)
-    "fe80::/10", // link-local
+    "fc00::/7",       // unique-local (ULA), incl. fd00:ec2::254 (AWS IMDSv6 metadata)
+    "fe80::/10",      // link-local
+    "2001::/32",      // Teredo (embeds IPv4; obsolete, refused outright)
+    "64:ff9b:1::/48", // local-use NAT64 (RFC 8215)
 ];
+
+/// Every IPv6 subnet the net permission denies: [`DENY_NET_IPV6_SUBNETS`] plus,
+/// for each IPv4 range in [`DENY_NET`], the IPv6 forms that carry an address
+/// from that range.
+///
+/// Deno compares a resolved address against the deny list by address family, and
+/// only unwraps `::ffff:a.b.c.d` for *literal* hosts. So a hostname whose AAAA
+/// record is `::ffff:127.0.0.1` passes the IPv4 `127.0.0.0/8` rule on the raw
+/// socket paths (`Deno.connect`, `node:net`, TLS, UDP, QUIC), and the kernel
+/// then connects to the embedded IPv4 address. Listing the IPv6 spellings as
+/// subnets closes that, and covers literal transition addresses as well. Kept in
+/// lockstep with `is_forbidden_ipv6` in `lit-actions-ext`.
+pub(crate) fn deny_net_ipv6_subnets() -> Vec<IpNetwork> {
+    let mut subnets: Vec<IpNetwork> = DENY_NET_IPV6_SUBNETS
+        .iter()
+        .map(|cidr| {
+            cidr.parse()
+                .expect("DENY_NET_IPV6_SUBNETS entries must be valid CIDRs")
+        })
+        .collect();
+    for entry in DENY_NET {
+        let Ok(IpNetwork::V4(v4)) = entry.parse::<IpNetwork>() else {
+            continue; // bracketed IPv6 literal
+        };
+        let base = u128::from(u32::from(v4.network()));
+        let prefix = v4.prefix();
+        // (bits above the IPv4 address, left shift of the IPv4 address)
+        for (high, shift) in [
+            (0xffff_u128 << 32, 0),      // ::ffff:a.b.c.d  IPv4-mapped
+            (0, 0),                      // ::a.b.c.d       IPv4-compatible
+            (0x0064_ff9b_u128 << 96, 0), // 64:ff9b::a.b.c.d  NAT64
+            (0x2002_u128 << 112, 80),    // 2002:AABB:CCDD::  6to4
+        ] {
+            let addr = std::net::Ipv6Addr::from(high | (base << shift));
+            let net = ipnetwork::Ipv6Network::new(addr, 128 - 32 - shift + prefix)
+                .expect("derived IPv6 deny prefix is at most 128");
+            subnets.push(IpNetwork::V6(net));
+        }
+    }
+    subnets
+}
 
 /// Build the `net` permission for user `fetch()`: allow all outbound hosts, but
 /// deny every internal range.
@@ -136,17 +186,14 @@ pub(crate) fn base_net_permission() -> UnaryPermission<NetDescriptor> {
 
     // IPv6 CIDR subnets, constructed directly (the string parser can't).
     let allow = egress_allowlist();
-    for cidr in DENY_NET_IPV6_SUBNETS {
-        let net: IpNetwork = cidr
-            .parse()
-            .expect("DENY_NET_IPV6_SUBNETS entries must be valid CIDRs");
+    for net in deny_net_ipv6_subnets() {
         // Match effective_deny_net: drop a range that covers an allowlisted IP.
         // Deny-wins semantics mean there's no finer carve than the whole subnet,
         // so make the (large) widening loud rather than silent.
         if let Some(ip) = allow.iter().find(|ip| net.contains(**ip)) {
             tracing::warn!(
                 allowlisted_ip = %ip,
-                subnet = %cidr,
+                subnet = %net,
                 "egress allowlist entry falls inside an internal IPv6 range; \
                  dropping the entire deny subnet re-opens literal-IP fetch() to \
                  the whole range"
@@ -332,6 +379,139 @@ mod tests {
         }
     }
 
+    /// Raw sockets (`Deno.connect`, `node:net`, …) check the address a
+    /// hostname *resolved* to with `check_net_resolved`, which does not unwrap
+    /// IPv4-in-IPv6. A DNS answer spelling an internal IPv4 address as IPv6 must
+    /// still be denied.
+    #[test]
+    fn resolved_ipv4_in_ipv6_addresses_are_denied() {
+        let mut perms = base_permissions();
+        for ip in [
+            "127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.1.2.3",
+            "::ffff:172.31.255.255",
+            "::ffff:192.168.1.1",
+            "::ffff:100.64.0.1",
+            "::ffff:0.0.0.0",
+            "::127.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "2002:7f00:1::",
+            "2002:a9fe:a9fe::1",
+            "2001:0:7f00:1::",
+            "64:ff9b:1::7f00:1",
+            "fd00:ec2::254",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(
+                perms
+                    .check_net_resolved(&ip, 5001, "Deno.connect()")
+                    .is_err(),
+                "resolved {ip} must be denied"
+            );
+        }
+        for ip in [
+            "8.8.8.8",
+            "::ffff:8.8.8.8",
+            "::ffff:172.32.0.1",
+            "64:ff9b::808:808",
+            "2002:808:808::1",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(
+                perms.check_net_resolved(&ip, 443, "Deno.connect()").is_ok(),
+                "resolved {ip} must be allowed"
+            );
+        }
+    }
+
+    /// Literal transition addresses skip DNS, so the permission layer is
+    /// the only gate for them, on `fetch()` and on raw sockets alike.
+    #[test]
+    fn literal_transition_addresses_are_denied() {
+        let mut perms = base_permissions();
+        for host in [
+            "[64:ff9b::7f00:1]",
+            "[2002:7f00:1::]",
+            "[2001:0:7f00:1::]",
+            "[64:ff9b:1::7f00:1]",
+            "[::127.0.0.1]",
+            "[::ffff:127.0.0.1]",
+        ] {
+            let url = url::Url::parse(&format!("http://{host}:5001/")).unwrap();
+            assert!(
+                perms.check_net_url(&url, "fetch()").is_err(),
+                "fetch to {host} must be denied"
+            );
+            assert!(
+                perms
+                    .check_net(&(host, Some(5001)), "Deno.connect()")
+                    .is_err(),
+                "connect to {host} must be denied"
+            );
+        }
+    }
+
+    /// The permission layer and the resolver classifier must agree, so neither
+    /// egress path is looser than the other.
+    #[test]
+    fn deny_list_agrees_with_is_forbidden_ip() {
+        let mut perms = base_permissions();
+        let v4 = [
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.128.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.32.0.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.20.0.1",
+            "255.255.255.255",
+            "255.255.255.254",
+            "8.8.8.8",
+            "1.1.1.1",
+        ];
+        let mut probes: Vec<IpAddr> = [
+            "::",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "2001::1",
+            "2001:db8::1",
+            "64:ff9b:1::1",
+            "2606:4700:4700::1111",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        for s in v4 {
+            let ip: std::net::Ipv4Addr = s.parse().unwrap();
+            let n = u128::from(u32::from(ip));
+            probes.push(IpAddr::V4(ip));
+            for bits in [
+                (0xffff_u128 << 32) | n,
+                n,
+                (0x0064_ff9b_u128 << 96) | n,
+                (0x2002_u128 << 112) | (n << 80) | 7,
+            ] {
+                probes.push(IpAddr::V6(bits.into()));
+            }
+        }
+        for ip in probes {
+            assert_eq!(
+                perms.check_net_resolved(&ip, 80, "Deno.connect()").is_err(),
+                is_forbidden_ip(ip),
+                "deny list and is_forbidden_ip disagree on {ip}"
+            );
+        }
+    }
+
     /// `base_net_permission` must both allow all public hosts and deny the full
     /// internal set (IPv4 CIDRs, single IPv6 literals, and IPv6 CIDR subnets).
     #[test]
@@ -349,6 +529,7 @@ mod tests {
                 "172.16.0.0/12" => "http://172.16.0.1/",
                 "192.168.0.0/16" => "http://192.168.0.1/",
                 "198.18.0.0/15" => "http://198.18.0.1/",
+                "255.255.255.255/32" => "http://255.255.255.255/",
                 "[::]" => "http://[::]/",
                 "[::1]" => "http://[::1]/",
                 other => panic!("unhandled DENY_NET entry {other}; add a probe"),

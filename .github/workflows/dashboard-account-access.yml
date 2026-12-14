@@ -87,6 +87,9 @@ jobs:
           cargo build --locked --manifest-path lit-api-server/Cargo.toml --features dstack --bin lit-api-server
           cargo build --locked --manifest-path lit-api-server/blockchain/rust_generator_and_deployer/Cargo.toml --bin contract_deployer
           cargo build --locked --manifest-path lit-payments/Cargo.toml --bin lit-payments
+      - name: Test historical LITKEY payment recovery with PostgreSQL
+        working-directory: lit-payments
+        run: DATABASE_URL="$TEST_DATABASE_URL" cargo test --locked --lib chain::tests::historical_paused_payment_uses_recovery_rate_and_original_discount -- --exact --ignored
       - name: Check out pinned TEE simulator
         uses: actions/checkout@v4
         with:

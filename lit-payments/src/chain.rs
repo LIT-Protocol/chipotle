@@ -218,19 +218,6 @@ pub fn classify_litkey_payment(
     })
 }
 
-pub async fn payment_exists(pool: &PgPool, log: &PaymentLog) -> Result<bool> {
-    let exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM litkey_payments WHERE chain_id = $1 AND tx_hash = $2 AND log_index = $3)",
-    )
-    .bind(log.chain_id)
-    .bind(format!("{:#x}", log.tx_hash))
-    .bind(log.log_index as i64)
-    .fetch_one(pool)
-    .await
-    .context("checking litkey payment idempotency")?;
-    Ok(exists)
-}
-
 pub async fn insert_payment(pool: &PgPool, payment: &NewLitkeyPayment) -> Result<bool> {
     let inserted = sqlx::query_scalar::<_, i64>(
         "INSERT INTO litkey_payments (
@@ -240,7 +227,7 @@ pub async fn insert_payment(pool: &PgPool, payment: &NewLitkeyPayment) -> Result
             stripe_balance_transaction_id
          ) VALUES (
             $1, $2, $3, $4, $5,
-            $6, $7, $8::numeric, $9::numeric,
+            $6, $7, $8::text::numeric, $9::text::numeric,
             $10, $11, $12, $13, $14
          ) ON CONFLICT (chain_id, tx_hash, log_index) DO NOTHING
          RETURNING id",
@@ -417,6 +404,87 @@ fn partial_credit_from_row(r: PartialCreditRow) -> Result<PartialLitkeyCredit> {
     })
 }
 
+/// Retry from the verified event stored on first claim. A no_customer row
+/// already has a valuation, even if pricing has since changed or stopped.
+pub(crate) async fn retry_unsettled_payment(
+    pool: &PgPool,
+    stripe: &StripeClient,
+    id: i64,
+) -> Result<()> {
+    let partial = prepare_unsettled_credit(pool, id, |wallet| async move {
+        customer::find_by_wallet(stripe, &wallet).await
+    })
+    .await?;
+    if let Some(partial) = partial {
+        complete_partial_litkey_credit(stripe, pool, &partial).await?;
+    }
+    Ok(())
+}
+
+async fn prepare_unsettled_credit<F>(
+    pool: &PgPool,
+    id: i64,
+    find_customer: impl FnOnce(String) -> F,
+) -> Result<Option<PartialLitkeyCredit>>
+where
+    F: Future<Output = Result<Option<String>>>,
+{
+    #[derive(sqlx::FromRow)]
+    struct Unsettled {
+        status: String,
+        wallet_address: String,
+        amount: String,
+        discount_basis_points: i64,
+    }
+    let Some(row) = sqlx::query_as::<_, Unsettled>(
+        "SELECT status, wallet_address, litkey_amount_wei::text AS amount,
+                discount_basis_points
+         FROM litkey_payments WHERE id = $1 AND status IN ('paused', 'no_customer')",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    if row.status == "paused" {
+        let Some(rate) = crate::rate::get_current(pool).await?.filter(|r| !r.stale) else {
+            return Ok(None);
+        };
+        let cents = crate::rate::litkey_wei_to_credit_cents(
+            &row.amount,
+            &rate.usd_wei_per_litkey,
+            row.discount_basis_points,
+        )?;
+        // Freeze the recovery valuation before customer lookup can fail.
+        let result = sqlx::query(
+            "UPDATE litkey_payments SET usd_wei_per_litkey = $2::text::numeric,
+                    cents_credited = $3, status = CASE WHEN $3 = 0 THEN 'dust' ELSE 'no_customer' END
+             WHERE id = $1 AND status = 'paused'",
+        ).bind(id).bind(rate.usd_wei_per_litkey).bind(cents).execute(pool).await?;
+        if cents == 0 || result.rows_affected() == 0 {
+            return Ok(None);
+        }
+    }
+    let Some(customer) = find_customer(row.wallet_address).await? else {
+        return Ok(None);
+    };
+    // The winning worker uses the persisted valuation and starts the replay
+    // window at promotion, even when the event itself is months old.
+    let query = format!(
+        "UPDATE litkey_payments SET status = 'credited', stripe_customer_id = $2, credited_at = now()
+         WHERE id = $1 AND status = 'no_customer' AND stripe_balance_transaction_id IS NULL
+         RETURNING {PARTIAL_CREDIT_COLUMNS}"
+    );
+    let updated = sqlx::query_as::<_, PartialCreditRow>(&query)
+        .bind(id)
+        .bind(customer)
+        .fetch_optional(pool)
+        .await?;
+    updated.map(partial_credit_from_row).transpose()
+}
+
 /// List every credited row still awaiting its `balance_transactions` write
 /// (`stripe_balance_transaction_id IS NULL`), oldest first. The reconciler
 /// age-gates each one before replaying the Stripe credit.
@@ -564,7 +632,9 @@ pub async fn lookup_payment_status(
     wallet: &str,
 ) -> Result<Option<(String, i64, time::OffsetDateTime)>> {
     sqlx::query_as::<_, (String, i64, time::OffsetDateTime)>(
-        "SELECT status, cents_credited, credited_at
+        "SELECT CASE WHEN status = 'credited' AND stripe_balance_transaction_id IS NULL
+                      THEN 'pending_credit' ELSE status END,
+                CASE WHEN status = 'credited' AND stripe_balance_transaction_id IS NULL THEN 0 ELSE cents_credited END, credited_at
          FROM litkey_payments
          WHERE chain_id = $1 AND tx_hash = $2 AND wallet_address = $3
          ORDER BY credited_at DESC
@@ -872,14 +942,27 @@ async fn claim_litkey_payment_tx(
     // the idempotency window a replay could double-credit, so we leave those
     // for the reconciler to surface for manual repair and just report status.
     if let Some(partial) = find_partial_litkey_credit(pool, tx_hash, wallet).await? {
-        if !partial.past_idempotency_window(time::OffsetDateTime::now_utc()) {
-            complete_partial_litkey_credit(stripe, pool, &partial).await?;
+        if !partial.past_idempotency_window(time::OffsetDateTime::now_utc())
+            && let Err(error) = complete_partial_litkey_credit(stripe, pool, &partial).await
+        {
+            tracing::warn!(
+                tx_hash,
+                log_index = partial.log.log_index,
+                "litkey partial credit retry failed: {error:?}"
+            );
         }
         return Ok(payment_status_response_from_row(
             lookup_payment_status(pool, tx_hash, wallet).await?,
         ));
     }
     if let Some(row) = lookup_payment_status(pool, tx_hash, wallet).await? {
+        if matches!(row.0.as_str(), "paused" | "no_customer") {
+            crate::litkey_reconciler::retry_due_payments(stripe, pool, Some((tx_hash, wallet)))
+                .await?;
+            return Ok(payment_status_response_from_row(
+                lookup_payment_status(pool, tx_hash, wallet).await?,
+            ));
+        }
         return Ok(payment_status_response_from_row(Some(row)));
     }
 
@@ -938,7 +1021,17 @@ pub async fn handle_confirmed_litkey_payment(
     log: &PaymentLog,
     discount_basis_points: i64,
 ) -> Result<()> {
-    if payment_exists(pool, log).await? {
+    // A concurrent claim may already have stored the event during receipt
+    // verification. Existing rows are handled by the scheduled retry paths.
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM litkey_payments WHERE chain_id = $1 AND tx_hash = $2 AND log_index = $3)",
+    )
+    .bind(log.chain_id)
+    .bind(format!("{:#x}", log.tx_hash))
+    .bind(log.log_index as i64)
+    .fetch_one(pool)
+    .await?
+    {
         return Ok(());
     }
 
@@ -957,7 +1050,7 @@ pub async fn handle_confirmed_litkey_payment(
     // row lands "partial" (`stripe_balance_transaction_id` NULL) until the
     // credit is confirmed; a crash after the Stripe call can no longer strand
     // a credit with no DB record, so a re-claim past Stripe's ~24h
-    // idempotency-key TTL short-circuits on `payment_exists` instead of
+    // idempotency-key TTL sees the existing credited row instead of
     // double-crediting. The `litkey_reconciler` completes any partial row
     // (retrying with the same idempotency key, which dedupes at Stripe).
     let inserted = insert_payment(pool, &decision.payment).await?;
@@ -1343,6 +1436,113 @@ mod tests {
         .await;
         let err = rpc.transaction_receipt(RECEIPT_TX_HASH).await.unwrap_err();
         assert!(err.to_string().contains("invalid argument"), "{err:#}");
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires PostgreSQL with permission to create a disposable database"]
+    async fn historical_paused_payment_uses_recovery_rate_and_original_discount(
+        pool: PgPool,
+    ) -> Result<()> {
+        sqlx::query(
+            "ALTER TABLE litkey_payments DROP COLUMN retry_after, DROP COLUMN retry_backoff",
+        )
+        .execute(&pool)
+        .await?;
+        let log = sample_payment_log();
+        let paused = classify_litkey_payment(&log, None, 2_000, None)?;
+        assert!(insert_payment(&pool, &paused.payment).await?);
+        let id: i64 = sqlx::query_scalar(
+            "UPDATE litkey_payments SET credited_at = now() - interval '30 days' RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261210000001_litkey_payment_retries.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        let stripe = StripeClient::new("sk_test_unused".into())?;
+        crate::litkey_reconciler::run_once(&stripe, &pool).await?;
+        let deferred: bool = sqlx::query_scalar(
+            "SELECT status = 'paused' AND retry_after > now() FROM litkey_payments WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+        assert!(deferred);
+        let tx_hash = format!("{:#x}", log.tx_hash);
+        let wallet = log.wallet_address();
+        let config = ChainConfig {
+            chain_id: BASE_CHAIN_ID,
+            alchemy_https_url: String::new(),
+            gateway_address: log.gateway_address,
+        };
+        let rpc = HttpGatewayRpc::new(&config);
+        let claim = || claim_litkey_payment_tx(&pool, &stripe, &rpc, &config, &tx_hash, &wallet, 0);
+        assert_eq!(claim().await?.status.as_deref(), Some("paused"));
+        let attempts = || {
+            sqlx::query_scalar::<_, i32>("SELECT retry_backoff FROM litkey_payments WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+        };
+        assert_eq!(attempts().await?, 1);
+        sqlx::query("UPDATE litkey_payments SET retry_after = now() WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        // A failed valuation read leaves the event pending and reserved.
+        sqlx::query("ALTER TABLE litkey_rate RENAME TO unavailable_rate")
+            .execute(&pool)
+            .await?;
+        let (a, b) = tokio::try_join!(claim(), claim())?;
+        sqlx::query("ALTER TABLE unavailable_rate RENAME TO litkey_rate")
+            .execute(&pool)
+            .await?;
+        assert_eq!(a.status.as_deref(), Some("paused"));
+        assert_eq!(a.status, b.status);
+        assert_eq!(attempts().await?, 2);
+        sqlx::query("INSERT INTO litkey_rate (usd_wei_per_litkey, source, fetched_at) VALUES (1000000000000000000, 'coingecko', now())").execute(&pool).await?;
+        assert!(
+            prepare_unsettled_credit(&pool, id, |_| async {
+                anyhow::bail!("customer lookup unavailable")
+            })
+            .await
+            .is_err()
+        );
+        let (status, cents, _) =
+            lookup_payment_status(&pool, &format!("{:#x}", log.tx_hash), &log.wallet_address())
+                .await?
+                .unwrap();
+        assert_eq!(status, "no_customer");
+        assert_eq!(cents, 125);
+        sqlx::query("DELETE FROM litkey_rate")
+            .execute(&pool)
+            .await?;
+        let customer = |wallet: String| {
+            assert_eq!(wallet, log.wallet_address());
+            async { Ok(Some("cus_recovered".to_string())) }
+        };
+        let (a, b) = tokio::try_join!(
+            prepare_unsettled_credit(&pool, id, customer),
+            prepare_unsettled_credit(&pool, id, customer)
+        )?;
+        assert_ne!(a.is_some(), b.is_some());
+        let partial = a.or(b).unwrap();
+        assert_eq!(partial.idempotency_key(), log.idempotency_key());
+        assert_eq!(partial.amount_cents(), -cents);
+        assert!(!partial.past_idempotency_window(time::OffsetDateTime::now_utc()));
+        let pending = lookup_payment_status(&pool, &tx_hash, &wallet)
+            .await?
+            .unwrap();
+        assert_eq!((pending.0.as_str(), pending.1), ("pending_credit", 0));
+        mark_payment_credited(&pool, &log, "cbtxn_recovered").await?;
+        assert!(list_partial_litkey_credits(&pool).await?.is_empty());
+        assert!(
+            prepare_unsettled_credit(&pool, id, |_| async { panic!("completed payment") })
+                .await?
+                .is_none()
+        );
+        Ok(())
     }
 
     fn sample_payment_log() -> PaymentLog {

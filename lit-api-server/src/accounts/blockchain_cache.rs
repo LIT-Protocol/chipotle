@@ -1,61 +1,117 @@
 //! Global blockchain data cache.
 //!
-//! Caches the results of on-chain permission checks (`canExecuteAction`,
-//! `canUseWalletInAction`, `canExecuteActionAndUseWallet`), wallet derivation
-//! lookups (`getWalletDerivation`), private-key export protected wallets, and calling usage keys' expirations
-//! (`listApiKeys`), so that repeated calls for the same API key and relevant
-//! parameters avoid redundant contract calls.
+//! Caches the results of on-chain permission checks (`canExecuteActionWithMeta`,
+//! `canUseWalletInActionWithMeta`, `canExecuteActionAndUseWalletWithMeta`), wallet
+//! derivation lookups (`getWalletDerivationWithMeta`), and private-key export
+//! protected wallets (`getProtectedWalletsWithMeta`), so repeated calls for the
+//! same API key and parameters avoid redundant contract calls.
+//!
+//! # Expiry semantics
 //!
 //! Permission grants expire after 5 minutes without a cache hit; each read
 //! renews that window, but never past the calling usage key's on-chain
-//! expiration. The contract compares the expiration with `block.timestamp`
-//! and nothing is emitted when a key expires, so no event can invalidate the
-//! grant. Each grant therefore carries the key's [`GrantDeadline`]: its TTL is
-//! capped at the deadline on insert and on every read, and [`get_or_fetch`]
-//! re-checks the deadline on every hit. Denials expire 30 seconds after
-//! insertion/update and reads do not extend them. Wallet derivations retain a
-//! fixed 5-minute TTL. Protected-wallet pairs also have a fixed 5-minute TTL. `try_get_with` coalesces concurrent misses per key.
+//! expiration. Because the contract compares `expiration` with `block.timestamp`
+//! and emits no event on expiry, each cached grant carries the key's
+//! [`GrantDeadline`] returned atomically by the `*WithMeta` view: its TTL is
+//! capped at the deadline on insert/update/read, and every cache hit re-checks
+//! `deadline.allows(unix_now())`. Active, never-expiring grants intentionally
+//! have no hard maximum wall-clock age so hot paths incur zero periodic RPC
+//! overhead; timely revocation of active grants relies on local mutation hooks
+//! and the supervised on-chain account-event listener. Denials expire 30 seconds
+//! after insertion and reads do not extend them. Wallet derivations and
+//! protected-wallet pairs keep a fixed 5-minute TTL. `try_get_with` coalesces
+//! concurrent misses per key.
 //!
-//! A key's deadline is read with `listApiKeys`, concurrently with the
-//! permission check it bounds ([`BlockchainCache::with_deadline`]), and is
-//! cached per key generation for 5 minutes, or 30 seconds if the read failed.
-//! Account-wide invalidations already list the account's usage keys, so they
-//! also seed each listed key's deadline at its new generation: the next
-//! uncached grant of each key then costs only its permission check. Keys named
-//! by the account events being processed are not seeded (see
-//! [`invalidate_for_account_hash`]).
+//! # Master-keyed O(1) invalidation and block watermarks
 //!
-//! API mutation hooks and the account-event listener invalidate both grants
-//! and denials using per-account generations embedded in cache keys. A bump
-//! makes subsequent lookups miss regardless of recent reads. Each replica
-//! must observe events independently; invalidation is process-local.
+//! Each `*WithMeta` contract view returns `(value, masterAccountHash, [expiration],
+//! blockNumber)` in a single `eth_call`. Watermark comparisons assume EVM
+//! `block.number` shares the same height space as RPC `eth_blockNumber`,
+//! `receipt.block_number`, and `log.block_number` (true on Base, OP Stack, and
+//! standard EVM chains; NOT true on Arbitrum/Orbit chains where `block.number`
+//! reports the L1 parent chain — enforced by the startup preflight). That
+//! enables four invariants with zero hot-path RPC overhead:
 //!
-//! Tradeoff: there is NO hard maximum age for continuously used grants of a
-//! key that never expires. A missed event, stopped listener, or incomplete
-//! usage-key invalidation can leave a hot stale grant usable indefinitely, or
-//! until the key's expiration if it has one. The 30-second denial TTL
-//! remains a fallback when a grant event is not successfully invalidated.
+//! 1. **Master-keyed invalidation:** Every cache entry is bound
+//!    to the calling key's generation, its owning master account's generation,
+//!    and a global cache epoch. Account-level mutations (group/action/PKP/wallet
+//!    changes) bump the master hash in memory in O(1) with **zero `listApiKeys`
+//!    RPCs** — so invalidation cannot fail on an enumeration RPC error and covers
+//!    accounts with arbitrarily many usage keys (including keys past index 1,000).
+//!    Usage-key-scoped mutations (`UsageApiKeySet`, `UsageApiKeyRemoved`) bump
+//!    only the affected usage key hash so sibling keys stay warm.
+//! 2. **Atomic deadlines:** Usage-key expirations come from the exact
+//!    same EVM state snapshot as the permission decision; there is no separate
+//!    `grant_deadlines` cache and no `listApiKeys` seeding that can overwrite a
+//!    shortened expiration.
+//! 3. **Block-watermark freshness:** Every invalidation records
+//!    the mined block number (`receipt.block_number` or `log.block_number`) as a
+//!    minimum acceptable block watermark. On a cache miss, if a lagging RPC
+//!    replica returns `blockNumber < required_min_block` (or if a relevant
+//!    generation bumped while the RPC was in flight), the stale response is
+//!    rejected and retried briefly rather than cached under the new generation.
+//! 4. **Global epoch:** When the supervised account-event
+//!    listener establishes its initial block cursor at startup or encounters an
+//!    unrecoverable catch-up gap, [`bump_global_epoch`] invalidates all prior
+//!    entries in O(1) and pins subsequent refills at or after the new head block.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::future::Future;
+use std::hash::Hash;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::accounts::signable_contract::RPC_STEP_TIMEOUT;
 use alloy::primitives::{Address, U256};
 use moka::Expiry;
 use moka::future::Cache;
 
 /// Idle expiration for positive permissions and fixed TTL for wallet
-/// derivations — 5 minutes. Permission reads renew this window; derivations
-/// retain their hard time-to-live cap.
+/// derivations and protected-wallet pairs — 5 minutes. Permission reads renew
+/// this window (capped at the key's deadline); derivations and protected
+/// wallets retain their hard time-to-live cap.
 const CACHE_TTL_SECS: u64 = 300;
 
 /// TTL in seconds for negative (denied) permission results. Kept short so
 /// permissions granted out-of-band (ChainSecured wallet-signed transactions
-/// submitted directly on-chain, or RPC state lag right after a grant) become
-/// visible quickly, while still absorbing bursts of repeated unauthorized
-/// requests between contract calls.
+/// submitted directly on-chain) become visible quickly, while still absorbing
+/// bursts of repeated unauthorized requests between contract calls.
 const NEGATIVE_CACHE_TTL_SECS: u64 = 30;
+
+/// Temporary uncacheable window applied ONLY if a locally mined mutation
+/// receipt (plus its logs and receipt re-query) omits its block number so
+/// read-after-write protection cannot pin a pre-mutation refill for 5 minutes.
+const UNCACHEABLE_FALLBACK_WINDOW: Duration = Duration::from_secs(30);
+
+/// Maximum entries per cache.
+const MAX_CAPACITY: u64 = 100_000;
+
+/// Maximum entries in each generation of the two-generation `key_to_master`
+/// index (`curr` + `prev` <= 200,000 total). Rotating generations avoids
+/// clearing all active keys at once and drops retired maps outside the lock.
+const MAX_KEY_TO_MASTER_GEN_ENTRIES: usize = 100_000;
+
+/// Maximum entries in `generations` before compacting behind a `global_epoch`
+/// bump + monotonic `global_min_block` preservation (dropping the retired map
+/// outside the write lock). Prevents unbounded growth under permissionless
+/// event churn while guaranteeing no prior cached entry can ever resurrect.
+const MAX_GENERATIONS_ENTRIES: usize = 500_000;
+
+/// Bounded retry attempts when a cold-miss `eth_call` lands on a lagging RPC
+/// replica behind a known invalidation block watermark (or races an in-flight
+/// invalidation).
+const STALE_READ_MAX_ATTEMPTS: usize = 5;
+
+/// Backoff delays between retries when a cold-miss `eth_call` observes a stale
+/// block number behind an invalidation watermark. Totals 3.25s (> 1.5 Base
+/// blocks) so a 1-block lagging replica or pre-confirmed receipt has time to
+/// seal without turning the first cold read after a write into an error.
+const STALE_READ_BACKOFFS_MS: [u64; STALE_READ_MAX_ATTEMPTS - 1] = [250, 500, 1_000, 1_500];
+
+/// Overall wall-clock deadline across all attempts of a single cold-miss fetch,
+/// ensuring stalled RPCs or repeated retries cannot pin coalesced waiters
+/// indefinitely.
+const COLD_FILL_DEADLINE: Duration = Duration::from_secs(20);
 
 /// TTL for a permission result: full TTL when authorized, short when denied.
 fn permission_ttl(authorized: bool) -> Duration {
@@ -66,17 +122,8 @@ fn permission_ttl(authorized: bool) -> Duration {
     }
 }
 
-/// Usage keys requested per `listApiKeys` page when resolving a deadline.
-const DEADLINE_PAGE_SIZE: u64 = 100;
-
-/// Pages scanned when resolving a deadline: the first 1000 usage keys, the
-/// same bound account invalidation uses. Grants to keys beyond it are served
-/// but not cached.
-const DEADLINE_MAX_PAGES: u64 = 10;
-
-/// Wall-clock time since the Unix epoch, the timebase of on-chain
-/// expirations. A clock set before the epoch leaves no time before any
-/// deadline.
+/// Wall-clock time since the Unix epoch, the timebase of on-chain expirations.
+/// A clock set before the epoch leaves no time before any deadline.
 fn unix_now() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -99,9 +146,6 @@ pub enum GrantDeadline {
 }
 
 impl GrantDeadline {
-    /// The key's expiration could not be resolved: its grants are not cached.
-    pub const UNRESOLVED: Self = Self::At(Duration::ZERO);
-
     /// Deadline for a usage key's on-chain `expiration` in Unix seconds.
     pub fn from_expiration(expiration: U256) -> Self {
         if expiration.is_zero() {
@@ -161,16 +205,33 @@ impl PermissionResult for (bool, bool) {
     }
 }
 
-/// A cached permission result and the deadline after which it is not served.
+/// Key-generation, master-account, and global-epoch metadata embedded in every
+/// cached value so hit-time and post-coalesce verification remain exact even
+/// if `key_to_master` was cold/rotated or a usage-key revocation landed while
+/// a coalesced waiter was suspended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CachedMeta {
+    pub key_gen: u64,
+    pub master_hash: U256,
+    pub master_gen: u64,
+    pub global_epoch: u64,
+}
+
+/// A cached permission result, its grant deadline, and its invalidation metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CachedPermission<T> {
     pub result: T,
     pub deadline: GrantDeadline,
+    pub meta: CachedMeta,
 }
 
 impl<T> CachedPermission<T> {
-    pub fn new(result: T, deadline: GrantDeadline) -> Self {
-        Self { result, deadline }
+    pub fn with_meta(result: T, deadline: GrantDeadline, meta: CachedMeta) -> Self {
+        Self {
+            result,
+            deadline,
+            meta,
+        }
     }
 }
 
@@ -183,16 +244,90 @@ impl<T: PermissionResult> CachedPermission<T> {
     }
 }
 
+/// A cached non-permission value (`wallet_derivation`, `protected_wallets`)
+/// paired with its invalidation metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachedValue<T> {
+    pub value: T,
+    pub meta: CachedMeta,
+}
+
+impl<T> CachedValue<T> {
+    pub fn new(value: T, meta: CachedMeta) -> Self {
+        Self { value, meta }
+    }
+}
+
+/// Atomic result of a `*WithMeta` contract view call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetaRead<T> {
+    pub value: T,
+    pub master_hash: U256,
+    pub expiration: U256,
+    pub block_number: u64,
+}
+
+/// Compact, zero-allocation cache key for `can_execute_action`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExecuteActionKey {
+    pub api_key_hash: U256,
+    pub key_gen: u64,
+    pub master_gen: u64,
+    pub global_epoch: u64,
+    pub cid_hash: U256,
+}
+
+/// Compact, zero-allocation cache key for `can_use_wallet_in_action`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UseWalletKey {
+    pub api_key_hash: U256,
+    pub key_gen: u64,
+    pub master_gen: u64,
+    pub global_epoch: u64,
+    pub cid_hash: U256,
+    pub wallet: Address,
+}
+
+/// Compact, zero-allocation cache key for `can_execute_action_and_use_wallet`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExecuteAndWalletKey {
+    pub api_key_hash: U256,
+    pub key_gen: u64,
+    pub master_gen: u64,
+    pub global_epoch: u64,
+    pub cid_hash: U256,
+    pub wallet: Address,
+}
+
+/// Compact, zero-allocation cache key for `get_wallet_derivation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WalletDerivationKey {
+    pub api_key_hash: U256,
+    pub key_gen: u64,
+    pub master_gen: u64,
+    pub global_epoch: u64,
+    pub wallet: Address,
+}
+
+/// Compact, zero-allocation cache key for `protected_wallets`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProtectedWalletsKey {
+    pub api_key_hash: U256,
+    pub key_gen: u64,
+    pub master_gen: u64,
+    pub global_epoch: u64,
+}
+
 /// Per-entry expiry for the permission caches. Denials expire after
 /// `NEGATIVE_CACHE_TTL_SECS` and reads do not extend them. Grants get
 /// `CACHE_TTL_SECS` and each read renews it. Every TTL is capped at the
 /// entry's deadline, so renewal cannot carry a grant past the key's expiry.
 struct PermissionExpiry;
 
-impl<T: PermissionResult> Expiry<String, CachedPermission<T>> for PermissionExpiry {
+impl<K, T: PermissionResult> Expiry<K, CachedPermission<T>> for PermissionExpiry {
     fn expire_after_create(
         &self,
-        _key: &String,
+        _key: &K,
         value: &CachedPermission<T>,
         _created_at: Instant,
     ) -> Option<Duration> {
@@ -201,7 +336,7 @@ impl<T: PermissionResult> Expiry<String, CachedPermission<T>> for PermissionExpi
 
     fn expire_after_update(
         &self,
-        _key: &String,
+        _key: &K,
         value: &CachedPermission<T>,
         _updated_at: Instant,
         _duration_until_expiry: Option<Duration>,
@@ -211,7 +346,7 @@ impl<T: PermissionResult> Expiry<String, CachedPermission<T>> for PermissionExpi
 
     fn expire_after_read(
         &self,
-        _key: &String,
+        _key: &K,
         value: &CachedPermission<T>,
         _read_at: Instant,
         duration_until_expiry: Option<Duration>,
@@ -225,153 +360,378 @@ impl<T: PermissionResult> Expiry<String, CachedPermission<T>> for PermissionExpi
     }
 }
 
-/// Serve a permission result from `cache`, fetching it with `fetch` on a miss.
-///
-/// [`PermissionExpiry`] already evicts a grant by its deadline. This also
-/// re-checks the deadline on every hit, so a wall-clock step since the TTL
-/// was computed cannot extend a grant. A stale grant is dropped and fetched
-/// again. A result fetched by this call is returned as is: it reflects the
-/// chain, whose block timestamps can trail the wall clock.
-pub async fn get_or_fetch<T, F, Fut>(
-    cache: &Cache<String, CachedPermission<T>>,
-    key: String,
-    fetch: F,
-) -> anyhow::Result<T>
-where
-    T: PermissionResult,
-    F: Fn() -> Fut,
-    Fut: Future<Output = anyhow::Result<CachedPermission<T>>>,
-{
-    let mut fetched = false;
-    let cached = cache
-        .try_get_with(key.clone(), async {
-            fetched = true;
-            fetch().await
-        })
-        .await
-        .map_err(|e: Arc<anyhow::Error>| anyhow::anyhow!("{:#}", e))?;
-    if fetched || cached.deadline.allows(unix_now()) {
-        return Ok(cached.result);
-    }
-    cache.invalidate(&key).await;
-    Ok(fetch().await?.result)
+/// Per-hash generation counter, minimum acceptable block watermark, last
+/// invalidation sequence number, and optional short uncacheable window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GenState {
+    generation: u64,
+    min_block: u64,
+    /// Monotonic `InvalidationState::bumps` sequence when this hash was last
+    /// bumped, allowing cold reads whose master was not known up front to
+    /// detect concurrent invalidations on THIS master without false retries
+    /// from unrelated accounts.
+    last_bump_seq: u64,
+    /// Set briefly only when a local write receipt omitted its block number,
+    /// keeping reads uncached until a confirmed block watermark arrives or
+    /// the short fallback window elapses.
+    uncacheable_until: Option<Instant>,
 }
 
-/// Find `api_key_hash`'s deadline in `listApiKeys` pages of
-/// `(apiKeyHash, expiration)`, scanning at most `DEADLINE_MAX_PAGES`. A key
-/// that is not listed (an account key, or one beyond the bound) resolves to
-/// [`GrantDeadline::UNRESOLVED`].
-async fn find_grant_deadline<F, Fut>(
-    api_key_hash: U256,
-    mut page: F,
-) -> anyhow::Result<GrantDeadline>
-where
-    F: FnMut(u64) -> Fut,
-    Fut: Future<Output = anyhow::Result<Vec<(U256, U256)>>>,
-{
-    for page_number in 0..DEADLINE_MAX_PAGES {
-        let keys = page(page_number).await?;
-        if let Some((_, expiration)) = keys.iter().find(|(hash, _)| *hash == api_key_hash) {
-            return Ok(GrantDeadline::from_expiration(*expiration));
-        }
-        // `listApiKeys` returns a short page once the list is exhausted.
-        if (keys.len() as u64) < DEADLINE_PAGE_SIZE {
-            break;
-        }
-    }
-    Ok(GrantDeadline::UNRESOLVED)
+/// All invalidation state protected by a single `RwLock` so every hot-path
+/// lookup takes one read lock and every invalidation updates generation,
+/// watermark, and index atomically.
+#[derive(Default)]
+struct InvalidationState {
+    /// Per-hash generation, watermark, and bump sequence. Keyed by `U256`
+    /// directly and compacted safely behind a `global_epoch` bump if it ever
+    /// reaches `MAX_GENERATIONS_ENTRIES`.
+    generations: HashMap<U256, GenState>,
+    /// Maximum `min_block` across entries in `generations`, maintained in O(1)
+    /// so compaction preserves every watermark without scanning the map.
+    max_hash_min_block: u64,
+    /// Two-generation fast-path index mapping a calling key hash to its owning
+    /// master hash (`curr` + `prev`). Rotating `curr -> prev` avoids clearing
+    /// all active keys at once and drops retired maps outside the lock.
+    key_to_master: HashMap<U256, U256>,
+    key_to_master_prev: HashMap<U256, U256>,
+    /// Global cache epoch bumped when the event listener establishes its
+    /// initial cursor, compacts `generations`, or recovers from an unreplayable
+    /// gap.
+    global_epoch: u64,
+    /// Global minimum acceptable block number accompanying `global_epoch`.
+    global_min_block: u64,
+    /// Monotonic counter of every generation or global-epoch bump.
+    bumps: u64,
 }
 
-/// A calling key's deadline lookup, as stored by the deadline cache.
+impl InvalidationState {
+    fn gen_state(&self, hash: U256) -> GenState {
+        self.generations.get(&hash).copied().unwrap_or_default()
+    }
+
+    fn lookup_master(&self, api_key_hash: U256) -> Option<U256> {
+        self.key_to_master
+            .get(&api_key_hash)
+            .or_else(|| self.key_to_master_prev.get(&api_key_hash))
+            .copied()
+    }
+
+    fn is_hash_uncacheable(&self, hash: U256) -> bool {
+        self.generations
+            .get(&hash)
+            .and_then(|g| g.uncacheable_until)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn is_pair_uncacheable(&self, api_key_hash: U256, master_hash: U256) -> bool {
+        self.is_hash_uncacheable(api_key_hash)
+            || (master_hash != api_key_hash && self.is_hash_uncacheable(master_hash))
+    }
+
+    fn snapshot(&self, api_key_hash: U256) -> VersionSnapshot {
+        let key_state = self.gen_state(api_key_hash);
+        let key_gen = key_state.generation;
+        let master_hash = self.lookup_master(api_key_hash);
+        let (master_gen, master_uncacheable) = match master_hash {
+            Some(m) if m == api_key_hash => (key_gen, false),
+            Some(m) => {
+                let ms = self.gen_state(m);
+                (
+                    ms.generation,
+                    ms.uncacheable_until.is_some_and(|u| Instant::now() < u),
+                )
+            }
+            None => (0, false),
+        };
+        let key_uncacheable = key_state
+            .uncacheable_until
+            .is_some_and(|u| Instant::now() < u);
+        VersionSnapshot {
+            key_gen,
+            master_hash,
+            master_gen,
+            global_epoch: self.global_epoch,
+            bumps: self.bumps,
+            uncacheable: key_uncacheable || master_uncacheable,
+        }
+    }
+
+    fn required_min_block(&self, api_key_hash: U256, master_hash: U256) -> u64 {
+        let key_min = self.gen_state(api_key_hash).min_block;
+        let master_min = if master_hash == api_key_hash {
+            key_min
+        } else {
+            self.gen_state(master_hash).min_block
+        };
+        key_min.max(master_min).max(self.global_min_block)
+    }
+
+    fn check_read(
+        &self,
+        api_key_hash: U256,
+        master_hash: U256,
+        block_number: u64,
+        pre: &VersionSnapshot,
+    ) -> ReadValidation {
+        if master_hash.is_zero() {
+            return ReadValidation::ZeroMasterHash;
+        }
+        let required_min_block = self.required_min_block(api_key_hash, master_hash);
+        if block_number < required_min_block {
+            return ReadValidation::Lagging {
+                block_number,
+                required_min_block,
+            };
+        }
+
+        let key_state = self.gen_state(api_key_hash);
+        let cur_key_gen = key_state.generation;
+        let master_state = if master_hash == api_key_hash {
+            key_state
+        } else {
+            self.gen_state(master_hash)
+        };
+        let cur_master_gen = master_state.generation;
+        let cur_global_epoch = self.global_epoch;
+
+        let raced = cur_key_gen != pre.key_gen
+            || cur_global_epoch != pre.global_epoch
+            || match pre.master_hash {
+                Some(m) if m == master_hash => cur_master_gen != pre.master_gen,
+                // Master was not known (or changed) when the RPC started: check
+                // whether THIS discovered master (not an unrelated account) was
+                // invalidated after `pre.bumps`.
+                _ => master_state.last_bump_seq > pre.bumps,
+            };
+        if raced {
+            return ReadValidation::RacedInvalidation;
+        }
+
+        let cacheable = !self.is_pair_uncacheable(api_key_hash, master_hash);
+        ReadValidation::Fresh {
+            meta: CachedMeta {
+                key_gen: cur_key_gen,
+                master_hash,
+                master_gen: cur_master_gen,
+                global_epoch: cur_global_epoch,
+            },
+            cacheable,
+        }
+    }
+
+    fn has_current_master_mappings(&self, api_key_hash: U256, master_hash: U256) -> bool {
+        self.key_to_master.get(&api_key_hash) == Some(&master_hash)
+            && (master_hash == api_key_hash
+                || self.key_to_master.get(&master_hash) == Some(&master_hash))
+    }
+
+    /// Record `api_key_hash -> master_hash` in the current generation, rotating
+    /// to `prev` if full and returning any retired map for deallocation outside
+    /// the write lock.
+    fn record_master(
+        &mut self,
+        api_key_hash: U256,
+        master_hash: U256,
+    ) -> Option<HashMap<U256, U256>> {
+        if master_hash.is_zero() {
+            return None;
+        }
+        let mut retired = None;
+        if self.key_to_master.len() >= MAX_KEY_TO_MASTER_GEN_ENTRIES
+            && !self.key_to_master.contains_key(&api_key_hash)
+        {
+            let prev_curr = std::mem::take(&mut self.key_to_master);
+            retired = Some(std::mem::replace(&mut self.key_to_master_prev, prev_curr));
+        }
+        self.key_to_master_prev.remove(&api_key_hash);
+        self.key_to_master.insert(api_key_hash, master_hash);
+        retired
+    }
+
+    fn remove_master_mapping(&mut self, hash: U256) {
+        self.key_to_master.remove(&hash);
+        self.key_to_master_prev.remove(&hash);
+    }
+
+    /// Compact `generations` if it exceeds `MAX_GENERATIONS_ENTRIES`, bumping
+    /// `global_epoch` (making all prior moka entries unreachable) and advancing
+    /// `global_min_block` so no watermark is ever lost. Returns the retired map
+    /// so the caller drops it outside the write lock.
+    fn maybe_compact_generations(&mut self, target_hash: U256) -> Option<HashMap<U256, GenState>> {
+        if self.generations.len() < MAX_GENERATIONS_ENTRIES
+            || self.generations.contains_key(&target_hash)
+        {
+            return None;
+        }
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+        self.global_min_block = self.global_min_block.max(self.max_hash_min_block);
+        self.max_hash_min_block = 0;
+        self.bumps = self.bumps.wrapping_add(1);
+        Some(std::mem::take(&mut self.generations))
+    }
+
+    fn bump_hash(
+        &mut self,
+        hash: U256,
+        min_block: Option<u64>,
+        clear_master_mapping: bool,
+        uncacheable_until: Option<Instant>,
+    ) -> (u64, u64, Option<HashMap<U256, GenState>>) {
+        let retired = self.maybe_compact_generations(hash);
+        self.bumps = self.bumps.wrapping_add(1);
+        let bump_seq = self.bumps;
+
+        let entry = self.generations.entry(hash).or_default();
+        entry.generation = entry.generation.wrapping_add(1);
+        entry.last_bump_seq = bump_seq;
+        if let Some(block) = min_block {
+            entry.min_block = entry.min_block.max(block);
+            self.max_hash_min_block = self.max_hash_min_block.max(entry.min_block);
+            // A real confirmed block watermark supersedes any temporary
+            // uncacheable fallback window.
+            entry.uncacheable_until = None;
+        } else if let Some(until) = uncacheable_until {
+            entry.uncacheable_until = Some(match entry.uncacheable_until {
+                Some(existing) => existing.max(until),
+                None => until,
+            });
+        }
+        let next = entry.generation;
+        let next_min_block = entry.min_block;
+        if clear_master_mapping {
+            self.remove_master_mapping(hash);
+        }
+        (next, next_min_block, retired)
+    }
+
+    /// Clear any stale `hash -> other_master` mapping without inserting into
+    /// `key_to_master` (handles squat eviction where a former usage key becomes
+    /// its own master while preventing permissionless event spam from filling
+    /// `key_to_master`).
+    fn clear_non_self_master_mapping(&mut self, hash: U256) {
+        if matches!(self.key_to_master.get(&hash), Some(&m) if m != hash) {
+            self.key_to_master.remove(&hash);
+        }
+        if matches!(self.key_to_master_prev.get(&hash), Some(&m) if m != hash) {
+            self.key_to_master_prev.remove(&hash);
+        }
+    }
+
+    fn bump_global_epoch(&mut self, min_block: Option<u64>) -> (u64, u64) {
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+        if let Some(block) = min_block {
+            self.global_min_block = self.global_min_block.max(block);
+        }
+        self.bumps = self.bumps.wrapping_add(1);
+        (self.global_epoch, self.global_min_block)
+    }
+
+    /// Reset block watermarks on a confirmed deep reorg or chain reset while
+    /// bumping `global_epoch` (invalidating every warm entry in O(1)) and
+    /// preserving any local writes committed after `preserve_after_seq` (i.e.
+    /// during the backward-reset confirmation window). Returns the retired
+    /// `generations` map so it is dropped outside the write lock.
+    fn reset_global_epoch_preserving_after(
+        &mut self,
+        block: u64,
+        preserve_after_seq: u64,
+    ) -> (u64, u64, HashMap<U256, GenState>) {
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+        self.global_min_block = block;
+        self.bumps = self.bumps.wrapping_add(1);
+
+        let old = std::mem::take(&mut self.generations);
+        self.max_hash_min_block = 0;
+
+        // If any hash was invalidated after `preserve_after_seq` (during the
+        // confirmation window), retain its watermark in the fresh map.
+        if preserve_after_seq < self.bumps.saturating_sub(1) {
+            for (&hash, &state) in &old {
+                if state.last_bump_seq > preserve_after_seq {
+                    self.max_hash_min_block = self.max_hash_min_block.max(state.min_block);
+                    self.generations.insert(hash, state);
+                }
+            }
+        }
+
+        (self.global_epoch, self.global_min_block, old)
+    }
+}
+
+/// Point-in-time snapshot of a key's generations and global epoch captured
+/// under a single read lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeadlineLookup {
-    /// Read from `listApiKeys`: [`GrantDeadline::UNRESOLVED`] if the key is
-    /// not listed.
-    Resolved(GrantDeadline),
-    /// The read failed. The key's grants are not cached until it succeeds.
-    Failed,
+pub(crate) struct VersionSnapshot {
+    pub(crate) key_gen: u64,
+    pub(crate) master_hash: Option<U256>,
+    pub(crate) master_gen: u64,
+    pub(crate) global_epoch: u64,
+    pub(crate) bumps: u64,
+    pub(crate) uncacheable: bool,
 }
 
-impl DeadlineLookup {
-    /// The deadline to cap grants at; a failed lookup allows no caching.
-    pub fn deadline(&self) -> GrantDeadline {
-        match self {
-            Self::Resolved(deadline) => *deadline,
-            Self::Failed => GrantDeadline::UNRESOLVED,
-        }
-    }
-
-    /// How long the lookup is kept from insertion: a failure only briefly,
-    /// so a transient RPC error does not leave the key's grants uncached for
-    /// the full TTL.
-    fn ttl(&self) -> Duration {
-        match self {
-            Self::Resolved(_) => Duration::from_secs(CACHE_TTL_SECS),
-            Self::Failed => Duration::from_secs(NEGATIVE_CACHE_TTL_SECS),
-        }
-    }
+/// Outcome of validating a `*WithMeta` read against current invalidation state.
+enum ReadValidation {
+    /// The read is at or after every relevant block watermark and no relevant
+    /// generation changed while it was in flight. Safe to serve (and cache
+    /// when `cacheable` is true).
+    Fresh { meta: CachedMeta, cacheable: bool },
+    /// The read came from a lagging RPC node (`block_number < required_min_block`).
+    Lagging {
+        block_number: u64,
+        required_min_block: u64,
+    },
+    /// A relevant generation or global epoch bumped while this read was in
+    /// flight (covers same-block / pre-confirmation races).
+    RacedInvalidation,
+    /// The contract/RPC returned a zero `masterAccountHash`, which no live
+    /// `*WithMeta` view ever emits. Fail closed rather than caching an entry
+    /// that cannot be invalidated by master account.
+    ZeroMasterHash,
 }
 
-/// Per-entry expiry for the deadline cache: [`DeadlineLookup::ttl`] from
-/// insertion or update. Reads do not extend it (the trait's default).
-struct DeadlineExpiry;
-
-impl Expiry<String, DeadlineLookup> for DeadlineExpiry {
-    fn expire_after_create(
-        &self,
-        _key: &String,
-        value: &DeadlineLookup,
-        _created_at: Instant,
-    ) -> Option<Duration> {
-        Some(value.ttl())
-    }
-
-    fn expire_after_update(
-        &self,
-        _key: &String,
-        value: &DeadlineLookup,
-        _updated_at: Instant,
-        _duration_until_expiry: Option<Duration>,
-    ) -> Option<Duration> {
-        Some(value.ttl())
-    }
-}
-
-/// Deadline-cache key for `api_key_hash` (decimal) at generation `generation`.
-fn deadline_key(api_key_hash: &str, generation: u64) -> String {
-    format!("{api_key_hash}:g{generation}:dl")
-}
-
-/// Maximum entries per cache.
-const MAX_CAPACITY: u64 = 100_000;
-
-/// Caches blockchain permission check results with per-account invalidation.
+/// Caches blockchain permission check results with master-keyed invalidation
+/// and block-watermark freshness enforcement.
 pub struct BlockchainCache {
     /// `can_execute_action` results.
-    execute_action: Cache<String, CachedPermission<bool>>,
+    execute_action: Cache<ExecuteActionKey, CachedPermission<bool>>,
     /// `can_use_wallet_in_action` results.
-    use_wallet: Cache<String, CachedPermission<bool>>,
+    use_wallet: Cache<UseWalletKey, CachedPermission<bool>>,
     /// `can_execute_action_and_use_wallet` results.
-    execute_and_wallet: Cache<String, CachedPermission<(bool, bool)>>,
+    execute_and_wallet: Cache<ExecuteAndWalletKey, CachedPermission<(bool, bool)>>,
     /// `get_wallet_derivation` results.
-    wallet_derivation: Cache<String, U256>,
+    wallet_derivation: Cache<WalletDerivationKey, CachedValue<U256>>,
     /// Admin and effective billing wallets for the private-key export guard.
-    protected_wallets: Cache<String, (Address, Address)>,
-    /// Calling keys' grant deadlines, from their on-chain expirations.
-    grant_deadlines: Cache<String, DeadlineLookup>,
-    /// Per-account generation counter keyed by the string representation of
-    /// the api_key_hash (`U256`). Uses a plain HashMap (no eviction) to
-    /// guarantee that a bumped generation is never lost. Each entry is ~100
-    /// bytes; even 100k accounts is only ~10MB.
-    generations: RwLock<HashMap<String, u64>>,
-    /// Generation bumps of any key so far, counted under the `generations`
-    /// write lock. Seeding compares it across a chain read to detect a bump
-    /// the read may predate.
-    bumps: AtomicU64,
+    protected_wallets: Cache<ProtectedWalletsKey, CachedValue<(Address, Address)>>,
+    /// Generations, block watermarks, `key_to_master` index, and global epoch.
+    state: RwLock<InvalidationState>,
+    /// Delay schedule used between stale-read retries (overridable in unit tests).
+    retry_backoffs: [Duration; STALE_READ_MAX_ATTEMPTS - 1],
+    /// Per-attempt timeout bounding each cold-miss metadata fetch.
+    fetch_timeout: Duration,
+    /// Overall wall-clock deadline across retries of a single cold-miss fill.
+    cold_fill_deadline: Duration,
 }
 
 impl BlockchainCache {
     fn new() -> Self {
+        Self::with_timeouts(
+            STALE_READ_BACKOFFS_MS.map(Duration::from_millis),
+            RPC_STEP_TIMEOUT,
+            COLD_FILL_DEADLINE,
+        )
+    }
+
+    #[cfg(test)]
+    fn with_retry_backoffs(retry_backoffs: [Duration; STALE_READ_MAX_ATTEMPTS - 1]) -> Self {
+        Self::with_timeouts(retry_backoffs, RPC_STEP_TIMEOUT, COLD_FILL_DEADLINE)
+    }
+
+    fn with_timeouts(
+        retry_backoffs: [Duration; STALE_READ_MAX_ATTEMPTS - 1],
+        fetch_timeout: Duration,
+        cold_fill_deadline: Duration,
+    ) -> Self {
         let ttl = Duration::from_secs(CACHE_TTL_SECS);
         // Permission expiry renews grants on reads, never past their deadline,
         // and leaves denials fixed. Do not add a hard TTL: it would cap the
@@ -393,47 +753,100 @@ impl BlockchainCache {
             .time_to_idle(ttl)
             .time_to_live(ttl)
             .build();
-        let grant_deadlines = Cache::builder()
+        let protected_wallets = Cache::builder()
             .max_capacity(MAX_CAPACITY)
-            .expire_after(DeadlineExpiry)
+            .time_to_live(ttl)
             .build();
         Self {
             execute_action,
             use_wallet,
             execute_and_wallet,
             wallet_derivation,
-            protected_wallets: Cache::builder()
-                .max_capacity(MAX_CAPACITY)
-                .time_to_live(ttl)
-                .build(),
-            grant_deadlines,
-            generations: RwLock::new(HashMap::new()),
-            bumps: AtomicU64::new(0),
+            protected_wallets,
+            state: RwLock::new(InvalidationState::default()),
+            retry_backoffs,
+            fetch_timeout,
+            cold_fill_deadline,
         }
     }
 
-    /// Read the current generation for an api_key_hash. Returns 0 if unseen.
-    fn generation(&self, api_key_hash: &str) -> u64 {
-        self.generations
-            .read()
-            .expect("generation lock poisoned")
-            .get(api_key_hash)
-            .copied()
-            .unwrap_or(0)
+    fn read_state(&self) -> std::sync::RwLockReadGuard<'_, InvalidationState> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_state(&self) -> std::sync::RwLockWriteGuard<'_, InvalidationState> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Snapshot the calling key's current generations, known master, and global epoch.
+    pub(crate) fn snapshot(&self, api_key_hash: U256) -> VersionSnapshot {
+        self.read_state().snapshot(api_key_hash)
+    }
+
+    /// Read the current generation for a hash (0 if unseen).
+    #[cfg(test)]
+    pub(crate) fn generation(&self, hash: U256) -> u64 {
+        self.read_state().gen_state(hash).generation
+    }
+
+    /// Read the current minimum acceptable block watermark for a hash (0 if none).
+    #[cfg(test)]
+    fn min_block(&self, hash: U256) -> u64 {
+        self.read_state().gen_state(hash).min_block
+    }
+
+    /// Look up the cached master account hash for `api_key_hash`, if known.
+    pub(crate) fn known_master(&self, api_key_hash: U256) -> Option<U256> {
+        self.read_state().lookup_master(api_key_hash)
+    }
+
+    /// Read the current global epoch.
+    #[cfg(test)]
+    pub(crate) fn global_epoch(&self) -> u64 {
+        self.read_state().global_epoch
+    }
+
+    /// Record a verified `api_key_hash -> master_hash` mapping (dropping any
+    /// rotated map outside the write lock).
+    #[cfg(test)]
+    pub(crate) fn record_master(&self, api_key_hash: U256, master_hash: U256) {
+        let retired = { self.write_state().record_master(api_key_hash, master_hash) };
+        drop(retired);
+    }
+
+    /// Current monotonic invalidation bump sequence number.
+    pub(crate) fn current_bump_seq(&self) -> u64 {
+        self.read_state().bumps
     }
 
     /// Build a cache key for `can_execute_action`.
-    pub fn execute_action_key(&self, api_key_hash: U256, cid_hash: U256) -> String {
-        let h = api_key_hash.to_string();
-        let g = self.generation(&h);
-        format!("{h}:g{g}:{cid_hash}")
+    pub fn execute_action_key(&self, api_key_hash: U256, cid_hash: U256) -> ExecuteActionKey {
+        let snap = self.snapshot(api_key_hash);
+        ExecuteActionKey {
+            api_key_hash,
+            key_gen: snap.key_gen,
+            master_gen: snap.master_gen,
+            global_epoch: snap.global_epoch,
+            cid_hash,
+        }
     }
 
     /// Build a cache key for `can_use_wallet_in_action`.
-    pub fn use_wallet_key(&self, api_key_hash: U256, cid_hash: U256, wallet: Address) -> String {
-        let h = api_key_hash.to_string();
-        let g = self.generation(&h);
-        format!("{h}:g{g}:{cid_hash}:{wallet:#x}")
+    pub fn use_wallet_key(
+        &self,
+        api_key_hash: U256,
+        cid_hash: U256,
+        wallet: Address,
+    ) -> UseWalletKey {
+        let snap = self.snapshot(api_key_hash);
+        UseWalletKey {
+            api_key_hash,
+            key_gen: snap.key_gen,
+            master_gen: snap.master_gen,
+            global_epoch: snap.global_epoch,
+            cid_hash,
+            wallet,
+        }
     }
 
     /// Build a cache key for `can_execute_action_and_use_wallet`.
@@ -442,202 +855,884 @@ impl BlockchainCache {
         api_key_hash: U256,
         cid_hash: U256,
         wallet: Address,
-    ) -> String {
-        let h = api_key_hash.to_string();
-        let g = self.generation(&h);
-        format!("{h}:g{g}:ew:{cid_hash}:{wallet:#x}")
+    ) -> ExecuteAndWalletKey {
+        let snap = self.snapshot(api_key_hash);
+        ExecuteAndWalletKey {
+            api_key_hash,
+            key_gen: snap.key_gen,
+            master_gen: snap.master_gen,
+            global_epoch: snap.global_epoch,
+            cid_hash,
+            wallet,
+        }
     }
 
     /// Build a cache key for `get_wallet_derivation`.
-    pub fn wallet_derivation_key(&self, api_key_hash: U256, wallet: Address) -> String {
-        let h = api_key_hash.to_string();
-        let g = self.generation(&h);
-        format!("{h}:g{g}:wd:{wallet:#x}")
-    }
-
-    /// Resolve protected wallets at the calling key's current generation.
-    /// Role changes propagate through the existing mutation/event invalidations.
-    /// A fixed TTL bounds staleness even for hot entries if an event is missed.
-    /// Failed/partial reads are not cached; concurrent misses share one fetch.
-    pub async fn protected_wallets(
+    pub fn wallet_derivation_key(
         &self,
         api_key_hash: U256,
-        fetch: impl std::future::Future<Output = anyhow::Result<(Address, Address)>>,
-    ) -> anyhow::Result<(Address, Address)> {
-        let h = api_key_hash.to_string();
-        let g = self.generation(&h);
-        self.protected_wallets
-            .try_get_with(format!("{h}:g{g}:pw"), fetch)
-            .await
-            .map_err(|e: Arc<anyhow::Error>| anyhow::anyhow!("{e:#}"))
+        wallet: Address,
+    ) -> WalletDerivationKey {
+        let snap = self.snapshot(api_key_hash);
+        WalletDerivationKey {
+            api_key_hash,
+            key_gen: snap.key_gen,
+            master_gen: snap.master_gen,
+            global_epoch: snap.global_epoch,
+            wallet,
+        }
     }
 
-    /// Build a cache key for a calling key's grant deadline. The generation
-    /// makes usage-key mutations (which can change the expiration) re-read it.
-    pub fn grant_deadline_key(&self, api_key_hash: U256) -> String {
-        let h = api_key_hash.to_string();
-        let g = self.generation(&h);
-        deadline_key(&h, g)
+    /// Build a cache key for `protected_wallets`.
+    pub fn protected_wallets_key(&self, api_key_hash: U256) -> ProtectedWalletsKey {
+        let snap = self.snapshot(api_key_hash);
+        ProtectedWalletsKey {
+            api_key_hash,
+            key_gen: snap.key_gen,
+            master_gen: snap.master_gen,
+            global_epoch: snap.global_epoch,
+        }
     }
 
     /// Reference to the `can_execute_action` cache.
-    pub fn execute_action_cache(&self) -> &Cache<String, CachedPermission<bool>> {
+    pub fn execute_action_cache(&self) -> &Cache<ExecuteActionKey, CachedPermission<bool>> {
         &self.execute_action
     }
 
     /// Reference to the `can_use_wallet_in_action` cache.
-    pub fn use_wallet_cache(&self) -> &Cache<String, CachedPermission<bool>> {
+    pub fn use_wallet_cache(&self) -> &Cache<UseWalletKey, CachedPermission<bool>> {
         &self.use_wallet
     }
 
     /// Reference to the `can_execute_action_and_use_wallet` cache.
-    pub fn execute_and_wallet_cache(&self) -> &Cache<String, CachedPermission<(bool, bool)>> {
+    pub fn execute_and_wallet_cache(
+        &self,
+    ) -> &Cache<ExecuteAndWalletKey, CachedPermission<(bool, bool)>> {
         &self.execute_and_wallet
     }
 
     /// Reference to the `get_wallet_derivation` cache.
-    pub fn wallet_derivation_cache(&self) -> &Cache<String, U256> {
+    pub fn wallet_derivation_cache(&self) -> &Cache<WalletDerivationKey, CachedValue<U256>> {
         &self.wallet_derivation
     }
 
-    /// Run the on-chain permission `check` for `api_key_hash` and pair its
-    /// result with the deadline that bounds caching it.
+    /// Reference to the `protected_wallets` cache.
+    pub fn protected_wallets_cache(
+        &self,
+    ) -> &Cache<ProtectedWalletsKey, CachedValue<(Address, Address)>> {
+        &self.protected_wallets
+    }
+
+    /// Verify that a cached value's embedded [`CachedMeta`] still matches the
+    /// current key generation, master generation, master ownership, and global
+    /// epoch.
     ///
-    /// The deadline is resolved concurrently with the check, so an uncached
-    /// grant waits for one chain round trip rather than two. Denials need no
-    /// deadline and get [`GrantDeadline::Never`], but they still wait for the
-    /// lookup; it is cached per key, so a denied key costs at most one extra
-    /// lookup per deadline TTL. The lookup also completes when the check
-    /// fails: dropping moka's `get_with` mid-lookup makes the callers waiting
-    /// on it retry, and it panics them after 200 such retries.
-    pub async fn with_deadline<T, F>(
+    /// Fast path: when `snap` already resolved the same `master_hash` as `meta`,
+    /// no second lock is needed. Explicit master mismatches (`Some(other)`) and
+    /// zero `master_hash` entries are always rejected.
+    fn is_meta_fresh(&self, api_key_hash: U256, snap: &VersionSnapshot, meta: &CachedMeta) -> bool {
+        if meta.key_gen != snap.key_gen
+            || meta.global_epoch != snap.global_epoch
+            || meta.master_hash.is_zero()
+        {
+            return false;
+        }
+        match snap.master_hash {
+            Some(m) if m == meta.master_hash => meta.master_gen == snap.master_gen,
+            // Explicit ownership mismatch (e.g. key rebound from master A to B):
+            // never accept an entry cached under the previous master.
+            Some(_) => false,
+            None => {
+                let state = self.read_state();
+                meta.key_gen == state.gen_state(api_key_hash).generation
+                    && meta.global_epoch == state.global_epoch
+                    && meta.master_gen == state.gen_state(meta.master_hash).generation
+                    && state
+                        .lookup_master(api_key_hash)
+                        .is_none_or(|m| m == meta.master_hash)
+            }
+        }
+    }
+
+    /// Validate a completed `*WithMeta` read against the current invalidation
+    /// state and the pre-call snapshot `pre`.
+    ///
+    /// Takes only the read lock when `key_to_master` already holds the
+    /// verified mappings, upgrading to a write lock (and re-validating) only
+    /// when a new or changed mapping needs to be recorded. If a validated read
+    /// discovers that `api_key_hash` changed ownership from an earlier master
+    /// to a new one, bumps `api_key_hash`'s generation atomically so entries
+    /// cached under the previous master become unreachable immediately.
+    fn validate_read(
         &self,
         api_key_hash: U256,
-        check: F,
-    ) -> anyhow::Result<CachedPermission<T>>
-    where
-        T: PermissionResult,
-        F: Future<Output = anyhow::Result<T>>,
-    {
-        let (result, deadline) = tokio::join!(check, self.grant_deadline(api_key_hash));
-        let result = result?;
-        let deadline = if result.grants_any() {
-            deadline
-        } else {
-            GrantDeadline::Never
-        };
-        Ok(CachedPermission::new(result, deadline))
-    }
-
-    /// Resolve `api_key_hash`'s on-chain expiration via `listApiKeys`, cached
-    /// per key generation. A failed lookup resolves to
-    /// [`GrantDeadline::UNRESOLVED`] for `NEGATIVE_CACHE_TTL_SECS`: grants are
-    /// still served from the chain but not cached, and the key is not
-    /// re-scanned on every request.
-    async fn grant_deadline(&self, api_key_hash: U256) -> GrantDeadline {
-        let key = self.grant_deadline_key(api_key_hash);
-        self.grant_deadlines
-            .get_with(key, async move {
-                let page = |page_number: u64| async move {
-                    let keys = super::list_api_keys_by_hash(
-                        api_key_hash,
-                        U256::from(page_number),
-                        U256::from(DEADLINE_PAGE_SIZE),
-                    )
-                    .await?;
-                    Ok(keys
-                        .into_iter()
-                        .map(|key| (key.apiKeyHash, key.expiration))
-                        .collect())
-                };
-                match find_grant_deadline(api_key_hash, page).await {
-                    Ok(deadline) => DeadlineLookup::Resolved(deadline),
-                    Err(e) => {
-                        tracing::warn!(
-                            "blockchain_cache: failed to resolve the expiration of {api_key_hash}: \
-                             {e:#}. Its grants will not be cached; retrying in \
-                             {NEGATIVE_CACHE_TTL_SECS}s."
-                        );
-                        DeadlineLookup::Failed
-                    }
+        master_hash: U256,
+        block_number: u64,
+        pre: &VersionSnapshot,
+    ) -> ReadValidation {
+        {
+            let state = self.read_state();
+            let validation = state.check_read(api_key_hash, master_hash, block_number, pre);
+            match validation {
+                ReadValidation::Fresh { .. }
+                    if state.has_current_master_mappings(api_key_hash, master_hash) =>
+                {
+                    return validation;
                 }
-            })
-            .await
-            .deadline()
-    }
+                ReadValidation::Fresh { .. } => {}
+                other => return other,
+            }
+        }
 
-    /// Bump the generation for a single api_key_hash, invalidating all cached
-    /// permission entries for that key.
-    fn bump_generation(&self, api_key_hash: &str) {
-        let mut generations = self.generations.write().expect("generation lock poisoned");
-        self.bump_locked(&mut generations, api_key_hash);
-    }
+        let (validation, retired_a, retired_b, retired_gens) = {
+            let mut state = self.write_state();
+            let mut validation = state.check_read(api_key_hash, master_hash, block_number, pre);
+            let mut retired_a = None;
+            let mut retired_b = None;
+            let mut retired_gens = None;
 
-    /// Bump `api_key_hash` in the write-locked `generations`; returns the new
-    /// generation.
-    fn bump_locked(&self, generations: &mut HashMap<String, u64>, api_key_hash: &str) -> u64 {
-        let entry = generations.entry(api_key_hash.to_string()).or_insert(0);
-        *entry = entry.wrapping_add(1);
-        let next = *entry;
-        self.bumps.fetch_add(1, Ordering::SeqCst);
-        tracing::debug!(
-            "blockchain_cache: bumped generation for {} to {}",
-            api_key_hash,
-            next
-        );
-        next
-    }
-
-    /// Generation bumps of any key so far. Read it before a chain read whose
-    /// result [`Self::bump_and_seed_deadlines`] will seed.
-    fn bump_count(&self) -> u64 {
-        self.bumps.load(Ordering::SeqCst)
-    }
-
-    /// Bump every usage key in `usage_keys`, `(apiKeyHash, expiration)` pairs
-    /// from one `listApiKeys` read, except `already_bumped`. Then seed each
-    /// listed key's grant deadline at its current generation from that read,
-    /// so its next uncached grant needs no `listApiKeys` scan of its own. Keys
-    /// in `unseeded` are bumped but not seeded.
-    ///
-    /// `bumps_before` is [`Self::bump_count`] from before the read was sent.
-    /// The read predates these bumps, so nothing is seeded if any generation
-    /// was bumped since: that bump may stand for a change the read missed,
-    /// such as an API hook's usage-key update mined during the read. Keys
-    /// bumped after the seeding move to a new generation, which the seed does
-    /// not reach.
-    async fn bump_and_seed_deadlines(
-        &self,
-        usage_keys: &[(U256, U256)],
-        already_bumped: Option<U256>,
-        unseeded: &HashSet<U256>,
-        bumps_before: u64,
-    ) {
-        let seeds: Vec<(String, GrantDeadline)> = {
-            let mut generations = self.generations.write().expect("generation lock poisoned");
-            let undisturbed = self.bump_count() == bumps_before;
-            let mut seeds = Vec::new();
-            for &(hash, expiration) in usage_keys {
-                let h = hash.to_string();
-                let g = if Some(hash) == already_bumped {
-                    generations.get(&h).copied().unwrap_or(0)
-                } else {
-                    self.bump_locked(&mut generations, &h)
-                };
-                if undisturbed && !unseeded.contains(&hash) {
-                    seeds.push((
-                        deadline_key(&h, g),
-                        GrantDeadline::from_expiration(expiration),
-                    ));
+            if let ReadValidation::Fresh {
+                ref mut meta,
+                cacheable: _,
+            } = validation
+            {
+                let ownership_changed = state
+                    .lookup_master(api_key_hash)
+                    .is_some_and(|prev| prev != master_hash);
+                if ownership_changed {
+                    let (next_key_gen, _, r_gens) =
+                        state.bump_hash(api_key_hash, Some(block_number), false, None);
+                    retired_gens = r_gens;
+                    meta.key_gen = next_key_gen;
+                    if master_hash == api_key_hash {
+                        meta.master_gen = next_key_gen;
+                    }
+                    meta.global_epoch = state.global_epoch;
+                }
+                retired_a = state.record_master(api_key_hash, master_hash);
+                if master_hash != api_key_hash {
+                    retired_b = state.record_master(master_hash, master_hash);
                 }
             }
-            seeds
+            (validation, retired_a, retired_b, retired_gens)
         };
-        for (key, deadline) in seeds {
-            self.grant_deadlines
-                .insert(key, DeadlineLookup::Resolved(deadline))
-                .await;
+        drop(retired_a);
+        drop(retired_b);
+        drop(retired_gens);
+        validation
+    }
+
+    /// Execute a `*WithMeta` read with bounded per-attempt timeouts, an overall
+    /// cold-fill deadline, and bounded retries if a lagging RPC replica answers
+    /// from a block older than a known invalidation watermark or if a relevant
+    /// generation bumps while the call is in flight.
+    ///
+    /// Fails closed (returns `Err`) if the RPC times out or remains behind the
+    /// watermark across all attempts, so a stale pre-revocation response is
+    /// never served or cached.
+    async fn fetch_validated<T, F, Fut>(
+        &self,
+        api_key_hash: U256,
+        fetch: &F,
+    ) -> anyhow::Result<(MetaRead<T>, CachedMeta, bool)>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = anyhow::Result<MetaRead<T>>>,
+    {
+        let deadline = Instant::now() + self.cold_fill_deadline;
+        let mut attempt = 0usize;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                tracing::warn!(
+                    api_key_hash = %api_key_hash,
+                    attempts = attempt,
+                    "blockchain_cache: cold permission fill exceeded overall deadline; failing closed"
+                );
+                anyhow::bail!(
+                    "blockchain verification timed out while waiting for fresh state; please retry"
+                );
+            }
+
+            let pre = self.snapshot(api_key_hash);
+            let step_budget = remaining.min(self.fetch_timeout);
+            let read = match tokio::time::timeout(step_budget, fetch()).await {
+                Ok(Ok(read)) => read,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    tracing::warn!(
+                        api_key_hash = %api_key_hash,
+                        attempt = attempt + 1,
+                        timeout = ?step_budget,
+                        "blockchain_cache: metadata RPC fetch timed out; failing closed"
+                    );
+                    anyhow::bail!(
+                        "blockchain permission read timed out after {step_budget:?}; please retry"
+                    );
+                }
+            };
+
+            match self.validate_read(api_key_hash, read.master_hash, read.block_number, &pre) {
+                ReadValidation::Fresh { meta, cacheable } => return Ok((read, meta, cacheable)),
+                ReadValidation::ZeroMasterHash => {
+                    tracing::warn!(
+                        api_key_hash = %api_key_hash,
+                        block_number = read.block_number,
+                        "blockchain_cache: contract view returned zero master account hash; failing closed"
+                    );
+                    anyhow::bail!("contract view returned invalid zero master account hash");
+                }
+                ReadValidation::Lagging {
+                    block_number,
+                    required_min_block,
+                } => {
+                    if let Some(&delay) = self.retry_backoffs.get(attempt) {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            anyhow::bail!(
+                                "blockchain state temporarily lagging behind recent account update; please retry"
+                            );
+                        }
+                        tracing::debug!(
+                            api_key_hash = %api_key_hash,
+                            block_number,
+                            required_min_block,
+                            attempt = attempt + 1,
+                            "blockchain_cache: lagging RPC read behind invalidation watermark; retrying"
+                        );
+                        tokio::time::sleep(delay.min(rem)).await;
+                        attempt += 1;
+                    } else {
+                        tracing::warn!(
+                            api_key_hash = %api_key_hash,
+                            block_number,
+                            required_min_block,
+                            attempts = STALE_READ_MAX_ATTEMPTS,
+                            "blockchain_cache: RPC remained behind invalidation watermark; failing closed"
+                        );
+                        anyhow::bail!(
+                            "blockchain state temporarily lagging behind recent account update; please retry"
+                        );
+                    }
+                }
+                ReadValidation::RacedInvalidation => {
+                    if let Some(&delay) = self.retry_backoffs.get(attempt) {
+                        tracing::debug!(
+                            api_key_hash = %api_key_hash,
+                            attempt = attempt + 1,
+                            "blockchain_cache: invalidation occurred during RPC read; retrying"
+                        );
+                        if !delay.is_zero() {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            let race_backoff = Duration::from_millis(10 * (attempt as u64 + 1));
+                            tokio::time::sleep(race_backoff.min(rem)).await;
+                        }
+                        attempt += 1;
+                    } else {
+                        tracing::warn!(
+                            api_key_hash = %api_key_hash,
+                            attempts = STALE_READ_MAX_ATTEMPTS,
+                            "blockchain_cache: permission read raced concurrent invalidations across all attempts"
+                        );
+                        anyhow::bail!(
+                            "account permissions updated concurrently during verification; please retry"
+                        );
+                    }
+                }
+            }
         }
+    }
+
+    /// Serve a permission decision from `cache`, fetching and validating via
+    /// `fetch` on a miss.
+    ///
+    /// Hot path (warm hit): one `RwLock::read` + one moka lookup + wall-clock
+    /// deadline check — zero allocations and zero RPCs.
+    ///
+    /// Cold miss: coalesced via `try_get_with`, validates `block_number >=
+    /// required_min_block` and in-flight generations, populates `key_to_master`,
+    /// re-verifies all three versions (`key_gen`, `master_gen`, `global_epoch`)
+    /// for coalesced waiters, and caches the decision paired with its atomic
+    /// `GrantDeadline`.
+    pub async fn get_or_fetch_permission<K, T, KeyFn, F, Fut>(
+        &self,
+        cache: &Cache<K, CachedPermission<T>>,
+        api_key_hash: U256,
+        build_key: KeyFn,
+        fetch: F,
+    ) -> anyhow::Result<T>
+    where
+        K: Copy + Eq + Hash + Send + Sync + 'static,
+        T: PermissionResult,
+        KeyFn: Fn(u64, u64, u64) -> K,
+        F: Fn() -> Fut,
+        Fut: Future<Output = anyhow::Result<MetaRead<T>>>,
+    {
+        let snap = self.snapshot(api_key_hash);
+        if !snap.uncacheable {
+            let key = build_key(snap.key_gen, snap.master_gen, snap.global_epoch);
+            if let Some(cached) = cache.get(&key).await {
+                if self.is_meta_fresh(api_key_hash, &snap, &cached.meta)
+                    && cached.deadline.allows(unix_now())
+                {
+                    return Ok(cached.result);
+                }
+                cache.invalidate(&key).await;
+            }
+        }
+
+        for _ in 0..STALE_READ_MAX_ATTEMPTS {
+            let snap = self.snapshot(api_key_hash);
+            if snap.uncacheable {
+                let (read, _, _) = self.fetch_validated(api_key_hash, &fetch).await?;
+                return Ok(read.value);
+            }
+            let key = build_key(snap.key_gen, snap.master_gen, snap.global_epoch);
+
+            let mut fetched = false;
+            let mut was_uncacheable = false;
+            let mut fetched_canonical: Option<(K, CachedPermission<T>)> = None;
+            let cached = cache
+                .try_get_with(key, async {
+                    fetched = true;
+                    let (read, meta, cacheable) =
+                        self.fetch_validated(api_key_hash, &fetch).await?;
+                    let deadline = if read.value.grants_any() {
+                        GrantDeadline::from_expiration(read.expiration)
+                    } else {
+                        GrantDeadline::Never
+                    };
+                    let entry = CachedPermission::with_meta(read.value, deadline, meta);
+                    if !cacheable {
+                        was_uncacheable = true;
+                    } else {
+                        let canonical_key =
+                            build_key(meta.key_gen, meta.master_gen, meta.global_epoch);
+                        if canonical_key != key {
+                            fetched_canonical = Some((canonical_key, entry.clone()));
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(entry)
+                })
+                .await
+                .map_err(|e: Arc<anyhow::Error>| anyhow::anyhow!("{:#}", e))?;
+
+            if was_uncacheable {
+                cache.invalidate(&key).await;
+                return Ok(cached.result);
+            }
+
+            let post_snap = self.snapshot(api_key_hash);
+            let meta_fresh = self.is_meta_fresh(api_key_hash, &post_snap, &cached.meta);
+
+            // If `key` was built while `key_to_master` was cold (e.g. master_gen=0
+            // vs actual master_gen=5), also warm the canonical key when still fresh
+            // and drop the cold placeholder key.
+            if let Some((canonical_key, entry)) = fetched_canonical {
+                if meta_fresh && !post_snap.uncacheable {
+                    cache.insert(canonical_key, entry).await;
+                }
+                cache.invalidate(&key).await;
+            }
+
+            // Both initializers and coalesced waiters must observe fresh
+            // `(key_gen, master_gen, global_epoch)` after `try_get_with`
+            // resumes; a freshly fetched result is allowed even if wall-clock
+            // skew puts it right at `deadline` (moka TTL is already 0).
+            if meta_fresh && (fetched || cached.deadline.allows(unix_now())) {
+                return Ok(cached.result);
+            }
+
+            cache.invalidate(&key).await;
+        }
+
+        anyhow::bail!("account permissions updated concurrently during verification; please retry")
+    }
+
+    /// Serve a fixed-TTL cached value (`wallet_derivation`, `protected_wallets`)
+    /// with master-keyed invalidation and block-watermark validation.
+    pub async fn get_or_fetch_value<K, T, KeyFn, F, Fut>(
+        &self,
+        cache: &Cache<K, CachedValue<T>>,
+        api_key_hash: U256,
+        build_key: KeyFn,
+        fetch: F,
+    ) -> anyhow::Result<T>
+    where
+        K: Copy + Eq + Hash + Send + Sync + 'static,
+        T: Clone + Send + Sync + 'static,
+        KeyFn: Fn(u64, u64, u64) -> K,
+        F: Fn() -> Fut,
+        Fut: Future<Output = anyhow::Result<MetaRead<T>>>,
+    {
+        let snap = self.snapshot(api_key_hash);
+        if !snap.uncacheable {
+            let key = build_key(snap.key_gen, snap.master_gen, snap.global_epoch);
+            if let Some(cached) = cache.get(&key).await {
+                if self.is_meta_fresh(api_key_hash, &snap, &cached.meta) {
+                    return Ok(cached.value);
+                }
+                cache.invalidate(&key).await;
+            }
+        }
+
+        for _ in 0..STALE_READ_MAX_ATTEMPTS {
+            let snap = self.snapshot(api_key_hash);
+            if snap.uncacheable {
+                let (read, _, _) = self.fetch_validated(api_key_hash, &fetch).await?;
+                return Ok(read.value);
+            }
+            let key = build_key(snap.key_gen, snap.master_gen, snap.global_epoch);
+
+            let mut was_uncacheable = false;
+            let mut fetched_canonical: Option<(K, CachedValue<T>)> = None;
+            let cached = cache
+                .try_get_with(key, async {
+                    let (read, meta, cacheable) =
+                        self.fetch_validated(api_key_hash, &fetch).await?;
+                    let entry = CachedValue::new(read.value, meta);
+                    if !cacheable {
+                        was_uncacheable = true;
+                    } else {
+                        let canonical_key =
+                            build_key(meta.key_gen, meta.master_gen, meta.global_epoch);
+                        if canonical_key != key {
+                            fetched_canonical = Some((canonical_key, entry.clone()));
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(entry)
+                })
+                .await
+                .map_err(|e: Arc<anyhow::Error>| anyhow::anyhow!("{:#}", e))?;
+
+            if was_uncacheable {
+                cache.invalidate(&key).await;
+                return Ok(cached.value);
+            }
+
+            let post_snap = self.snapshot(api_key_hash);
+            let meta_fresh = self.is_meta_fresh(api_key_hash, &post_snap, &cached.meta);
+
+            if let Some((canonical_key, entry)) = fetched_canonical {
+                if meta_fresh && !post_snap.uncacheable {
+                    cache.insert(canonical_key, entry).await;
+                }
+                cache.invalidate(&key).await;
+            }
+
+            if meta_fresh {
+                return Ok(cached.value);
+            }
+
+            cache.invalidate(&key).await;
+        }
+
+        anyhow::bail!("account data updated concurrently during verification; please retry")
+    }
+
+    /// Resolve `can_execute_action` through the cache.
+    pub async fn execute_action<F, Fut>(
+        &self,
+        api_key_hash: U256,
+        cid_hash: U256,
+        fetch: F,
+    ) -> anyhow::Result<bool>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = anyhow::Result<MetaRead<bool>>>,
+    {
+        self.get_or_fetch_permission(
+            &self.execute_action,
+            api_key_hash,
+            |key_gen, master_gen, global_epoch| ExecuteActionKey {
+                api_key_hash,
+                key_gen,
+                master_gen,
+                global_epoch,
+                cid_hash,
+            },
+            fetch,
+        )
+        .await
+    }
+
+    /// Resolve `can_use_wallet_in_action` through the cache.
+    pub async fn use_wallet<F, Fut>(
+        &self,
+        api_key_hash: U256,
+        cid_hash: U256,
+        wallet: Address,
+        fetch: F,
+    ) -> anyhow::Result<bool>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = anyhow::Result<MetaRead<bool>>>,
+    {
+        self.get_or_fetch_permission(
+            &self.use_wallet,
+            api_key_hash,
+            |key_gen, master_gen, global_epoch| UseWalletKey {
+                api_key_hash,
+                key_gen,
+                master_gen,
+                global_epoch,
+                cid_hash,
+                wallet,
+            },
+            fetch,
+        )
+        .await
+    }
+
+    /// Resolve `can_execute_action_and_use_wallet` through the cache.
+    pub async fn execute_and_wallet<F, Fut>(
+        &self,
+        api_key_hash: U256,
+        cid_hash: U256,
+        wallet: Address,
+        fetch: F,
+    ) -> anyhow::Result<(bool, bool)>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = anyhow::Result<MetaRead<(bool, bool)>>>,
+    {
+        self.get_or_fetch_permission(
+            &self.execute_and_wallet,
+            api_key_hash,
+            |key_gen, master_gen, global_epoch| ExecuteAndWalletKey {
+                api_key_hash,
+                key_gen,
+                master_gen,
+                global_epoch,
+                cid_hash,
+                wallet,
+            },
+            fetch,
+        )
+        .await
+    }
+
+    /// Resolve `get_wallet_derivation` through the cache.
+    pub async fn wallet_derivation<F, Fut>(
+        &self,
+        api_key_hash: U256,
+        wallet: Address,
+        fetch: F,
+    ) -> anyhow::Result<U256>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = anyhow::Result<MetaRead<U256>>>,
+    {
+        self.get_or_fetch_value(
+            &self.wallet_derivation,
+            api_key_hash,
+            |key_gen, master_gen, global_epoch| WalletDerivationKey {
+                api_key_hash,
+                key_gen,
+                master_gen,
+                global_epoch,
+                wallet,
+            },
+            fetch,
+        )
+        .await
+    }
+
+    /// Resolve protected wallets `(admin, billing)` through the cache.
+    pub async fn protected_wallets<F, Fut>(
+        &self,
+        api_key_hash: U256,
+        fetch: F,
+    ) -> anyhow::Result<(Address, Address)>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = anyhow::Result<MetaRead<(Address, Address)>>>,
+    {
+        self.get_or_fetch_value(
+            &self.protected_wallets,
+            api_key_hash,
+            |key_gen, master_gen, global_epoch| ProtectedWalletsKey {
+                api_key_hash,
+                key_gen,
+                master_gen,
+                global_epoch,
+            },
+            fetch,
+        )
+        .await
+    }
+
+    /// Bump the generation for a single hash (and optionally advance its
+    /// minimum acceptable block watermark). Used for usage-key-scoped events
+    /// and direct key invalidations; clears any cached `key_to_master` mapping
+    /// for `hash` in case the key was removed or re-bound.
+    pub(crate) fn bump_key(&self, hash: U256, min_block: Option<u64>) {
+        self.bump_key_with_uncacheable(hash, min_block, None);
+    }
+
+    fn bump_key_with_uncacheable(
+        &self,
+        hash: U256,
+        min_block: Option<u64>,
+        uncacheable_until: Option<Instant>,
+    ) {
+        let (generation, effective_min_block, retired) = {
+            let mut state = self.write_state();
+            state.bump_hash(hash, min_block, true, uncacheable_until)
+        };
+        drop(retired);
+        tracing::debug!(
+            hash = %hash,
+            generation,
+            min_block = effective_min_block,
+            "blockchain_cache: bumped key generation"
+        );
+    }
+
+    /// Bump a single hash's generation without modifying `key_to_master`
+    /// (used for cold local mutations before `resolveToMaster` confirms the
+    /// caller's master, so a transient resolve failure cannot poison
+    /// `key_to_master`).
+    pub(crate) fn bump_hash_keep_mapping(
+        &self,
+        hash: U256,
+        min_block: Option<u64>,
+        uncacheable_until: Option<Instant>,
+    ) {
+        let (generation, effective_min_block, retired) = {
+            let mut state = self.write_state();
+            state.bump_hash(hash, min_block, false, uncacheable_until)
+        };
+        drop(retired);
+        tracing::debug!(
+            hash = %hash,
+            generation,
+            min_block = effective_min_block,
+            "blockchain_cache: bumped caller generation"
+        );
+    }
+
+    /// Bump the generation for a master account hash in O(1) memory (zero RPCs).
+    /// Invalidates the master account and every usage key belonging to it.
+    /// Does NOT insert into `key_to_master` (preventing permissionless events
+    /// from thrashing the index), while clearing any stale non-self mapping if
+    /// a former usage key became a master via squat eviction.
+    pub(crate) fn bump_account(&self, master_hash: U256, min_block: Option<u64>) {
+        self.bump_account_with_uncacheable(master_hash, min_block, None);
+    }
+
+    fn bump_account_with_uncacheable(
+        &self,
+        master_hash: U256,
+        min_block: Option<u64>,
+        uncacheable_until: Option<Instant>,
+    ) {
+        let (generation, effective_min_block, retired) = {
+            let mut state = self.write_state();
+            let res = state.bump_hash(master_hash, min_block, false, uncacheable_until);
+            state.clear_non_self_master_mapping(master_hash);
+            res
+        };
+        drop(retired);
+        tracing::debug!(
+            master_hash = %master_hash,
+            generation,
+            min_block = effective_min_block,
+            "blockchain_cache: bumped account generation"
+        );
+    }
+
+    /// Atomically bump both a known master hash and its calling usage key
+    /// without clearing the verified `caller_hash -> master_hash` mapping.
+    pub(crate) fn bump_account_and_caller(
+        &self,
+        master_hash: U256,
+        caller_hash: U256,
+        min_block: Option<u64>,
+        uncacheable_until: Option<Instant>,
+        record_verified_mapping: bool,
+    ) {
+        let ((master_gen, master_min, r1), (caller_gen, caller_min, r2), rm1, rm2) = {
+            let mut state = self.write_state();
+            let m = state.bump_hash(master_hash, min_block, false, uncacheable_until);
+            state.clear_non_self_master_mapping(master_hash);
+            let c = if caller_hash != master_hash {
+                // Only `master_hash` carries the account-wide `uncacheable_until`
+                // window so a subsequent confirmed account watermark clears it
+                // for both the master and all usage keys without masking any
+                // independent per-key uncacheable window.
+                state.bump_hash(caller_hash, min_block, false, None)
+            } else {
+                (m.0, m.1, None)
+            };
+            let (rm1, rm2) = if record_verified_mapping {
+                let a = state.record_master(caller_hash, master_hash);
+                let b = if master_hash != caller_hash {
+                    state.record_master(master_hash, master_hash)
+                } else {
+                    None
+                };
+                (a, b)
+            } else {
+                (None, None)
+            };
+            (m, c, rm1, rm2)
+        };
+        drop(r1);
+        drop(r2);
+        drop(rm1);
+        drop(rm2);
+        tracing::debug!(
+            master_hash = %master_hash,
+            master_gen,
+            master_min,
+            caller_hash = %caller_hash,
+            caller_gen,
+            caller_min,
+            "blockchain_cache: bumped account and caller generations"
+        );
+    }
+
+    /// Atomically validate that `caller_hash` was not removed/re-bound while
+    /// `resolveToMaster` was in flight (`pre_key_gen`, `pre_epoch`), then record
+    /// `caller_hash -> master_hash` and bump `master_hash` if distinct.
+    ///
+    /// Even if `caller_hash` changed concurrently, `master_hash` is still
+    /// bumped (never hurts freshness), while the potentially obsolete
+    /// `caller_hash -> master_hash` mapping is NOT recorded.
+    pub(crate) fn apply_resolved_master(
+        &self,
+        caller_hash: U256,
+        master_hash: U256,
+        pre_key_gen: u64,
+        pre_epoch: u64,
+        min_block: Option<u64>,
+        uncacheable_until: Option<Instant>,
+    ) {
+        let (retired_gens, rm1, rm2) = {
+            let mut state = self.write_state();
+            let still_unmodified = state.gen_state(caller_hash).generation == pre_key_gen
+                && state.global_epoch == pre_epoch
+                && state.lookup_master(caller_hash).is_none();
+            let (rm1, rm2) = if still_unmodified {
+                let a = state.record_master(caller_hash, master_hash);
+                let b = if master_hash != caller_hash {
+                    state.record_master(master_hash, master_hash)
+                } else {
+                    None
+                };
+                (a, b)
+            } else {
+                (None, None)
+            };
+            let retired_gens = if master_hash != caller_hash {
+                let (_, _, r) = state.bump_hash(master_hash, min_block, false, uncacheable_until);
+                state.clear_non_self_master_mapping(master_hash);
+                r
+            } else {
+                None
+            };
+            (retired_gens, rm1, rm2)
+        };
+        drop(retired_gens);
+        drop(rm1);
+        drop(rm2);
+    }
+
+    /// Event-listener variant of [`Self::bump_key`]: skips bumping when
+    /// `event_block` is strictly older than the hash's already-enforced
+    /// watermark (`event_block < effective_min_block`). Equal-block events still
+    /// bump so same-block external revocations (e.g. Base Flashblocks) are
+    /// never missed.
+    pub(crate) fn bump_key_from_event(&self, hash: U256, event_block: Option<u64>) -> bool {
+        let (generation, min_block, retired) = {
+            let mut state = self.write_state();
+            if let Some(block) = event_block {
+                let effective_min = state.gen_state(hash).min_block.max(state.global_min_block);
+                if block < effective_min {
+                    return false;
+                }
+            }
+            state.bump_hash(hash, event_block, true, None)
+        };
+        drop(retired);
+        tracing::debug!(
+            hash = %hash,
+            generation,
+            min_block,
+            "blockchain_cache: bumped key generation from event"
+        );
+        true
+    }
+
+    /// Event-listener variant of [`Self::bump_account`]: skips bumping when
+    /// `event_block` is strictly older than the master hash's already-enforced
+    /// watermark (`event_block < effective_min_block`). Equal-block events still
+    /// bump so same-block external revocations (Base Flashblocks) and failed
+    /// local `resolveToMaster` fallbacks are always applied.
+    pub(crate) fn bump_account_from_event(
+        &self,
+        master_hash: U256,
+        event_block: Option<u64>,
+    ) -> bool {
+        let (generation, min_block, retired) = {
+            let mut state = self.write_state();
+            if let Some(block) = event_block {
+                let effective_min = state
+                    .gen_state(master_hash)
+                    .min_block
+                    .max(state.global_min_block);
+                if block < effective_min {
+                    return false;
+                }
+            }
+            let res = state.bump_hash(master_hash, event_block, false, None);
+            state.clear_non_self_master_mapping(master_hash);
+            res
+        };
+        drop(retired);
+        tracing::debug!(
+            master_hash = %master_hash,
+            generation,
+            min_block,
+            "blockchain_cache: bumped account generation from event"
+        );
+        true
+    }
+
+    /// Bump the global cache epoch and advance `global_min_block`, invalidating
+    /// every cached entry across all accounts in O(1).
+    pub(crate) fn bump_global_epoch_internal(&self, min_block: Option<u64>) {
+        let (global_epoch, global_min_block) = {
+            let mut state = self.write_state();
+            state.bump_global_epoch(min_block)
+        };
+        tracing::info!(
+            global_epoch,
+            global_min_block,
+            "blockchain_cache: bumped global epoch"
+        );
+    }
+
+    /// Bump the global cache epoch and reset stale block watermarks to `block`
+    /// after a confirmed deep reorg or chain reset, preserving any local
+    /// mutations recorded after `preserve_after_seq`.
+    pub(crate) fn reset_global_epoch_preserving_internal(
+        &self,
+        block: u64,
+        preserve_after_seq: u64,
+    ) {
+        let (global_epoch, global_min_block, retired) = {
+            let mut state = self.write_state();
+            state.reset_global_epoch_preserving_after(block, preserve_after_seq)
+        };
+        drop(retired);
+        tracing::warn!(
+            global_epoch,
+            global_min_block,
+            preserve_after_seq,
+            "blockchain_cache: reset watermarks and bumped global epoch"
+        );
     }
 }
 
@@ -656,143 +1751,203 @@ pub fn get() -> Option<&'static BlockchainCache> {
     BLOCKCHAIN_CACHE_INSTANCE.get()
 }
 
-/// Invalidate cached permission entries for the given `api_key_hash` (`U256`).
+/// Invalidate cached entries for a single `api_key_hash` at `min_block`.
 ///
-/// Unlike [`invalidate_for_key`], this takes the already-computed hash directly,
-/// matching the generation-map key format used by the `*_key` builders. It is
-/// the entry point used by the on-chain account-event listener
-/// ([`crate::account_events`]), which receives `apiKeyHash` values straight from
-/// emitted contract events.
+/// Clears any `key_to_master` mapping for `api_key_hash` so removed or
+/// re-bound usage keys cannot retain a stale master association.
+pub fn invalidate_for_hash_at_block(api_key_hash: U256, min_block: Option<u64>) {
+    if let Some(cache) = get() {
+        cache.bump_key(api_key_hash, min_block);
+    }
+}
+
+/// Invalidate cached entries for a single `api_key_hash` without advancing a
+/// block watermark.
 pub fn invalidate_for_hash(api_key_hash: U256) {
+    invalidate_for_hash_at_block(api_key_hash, None);
+}
+
+/// Event-listener variant of [`invalidate_for_hash_at_block`] that skips logs
+/// strictly older than the hash's already-enforced watermark.
+pub fn invalidate_for_hash_from_event(api_key_hash: U256, event_block: Option<u64>) -> bool {
+    get().is_some_and(|cache| cache.bump_key_from_event(api_key_hash, event_block))
+}
+
+/// Invalidate cached entries for an entire account (master key and every usage
+/// key under it, regardless of key count) in O(1) memory with zero RPC calls.
+///
+/// Used by the on-chain account-event listener ([`crate::account_events`]) for
+/// account-wide mutations (`Group*`, `Action*`, `Pkp*`, `WalletDerivation*`,
+/// `Account*`). Because it makes no `listApiKeys` RPC, it cannot fail on a
+/// transient enumeration error and has no 1,000-key pagination cap.
+pub fn invalidate_for_account_hash_at_block(account_api_key_hash: U256, min_block: Option<u64>) {
     if let Some(cache) = get() {
-        cache.bump_generation(&api_key_hash.to_string());
+        cache.bump_account(account_api_key_hash, min_block);
     }
 }
 
-/// Invalidate cached permission entries for an entire account identified by its
-/// on-chain `apiKeyHash`: the account (master) key and every usage key under it.
-///
-/// Hash-based analogue of [`invalidate_for_account`], used by the on-chain
-/// account-event listener ([`crate::account_events`]). Account-level mutation
-/// events (group/action/PKP) carry only the master `apiKeyHash`, but cached
-/// permission entries are keyed per *calling* key (master or usage), so
-/// usage-key-authenticated traffic would otherwise serve stale results.
-/// Resolves the usage keys via a chain call to `list_api_keys_by_hash`, and
-/// seeds each listed key's grant deadline from the same call.
-///
-/// Keys in `changed`, those named by the events being processed, are bumped
-/// but not seeded. The listing is read right after the events' block was
-/// observed, possibly from an RPC node that has not imported it yet, so it can
-/// predate exactly the change those events made, such as a `UsageApiKeySet`
-/// that moves a key's expiration earlier. Such a key reads its own expiration
-/// at its next uncached grant, concurrently with the permission check.
-///
-/// **Limitation:** Only the first 1000 usage keys are invalidated, matching
-/// [`invalidate_for_account`]. Grants to keys beyond that are never cached:
-/// their expiration lookup scans the same first 1000 keys and fails closed.
-/// Their denials, wallet derivations, and protected-wallet pairs still rely on expiration.
-pub async fn invalidate_for_account_hash(account_api_key_hash: U256, changed: &HashSet<U256>) {
-    let Some(cache) = get() else { return };
-    cache.bump_generation(&account_api_key_hash.to_string());
-    let bumps_before = cache.bump_count();
+/// Event-listener variant of [`invalidate_for_account_hash_at_block`] that
+/// skips logs strictly older than the account's already-enforced watermark.
+pub fn invalidate_for_account_hash_from_event(
+    account_api_key_hash: U256,
+    event_block: Option<u64>,
+) -> bool {
+    get().is_some_and(|cache| cache.bump_account_from_event(account_api_key_hash, event_block))
+}
 
-    match super::list_api_keys_by_hash(account_api_key_hash, U256::ZERO, U256::from(1000u64)).await
-    {
-        Ok(usage_keys) => {
-            let listed: Vec<(U256, U256)> = usage_keys
-                .iter()
-                .map(|uk| (uk.apiKeyHash, uk.expiration))
-                .collect();
-            cache
-                .bump_and_seed_deadlines(&listed, None, changed, bumps_before)
-                .await;
-            tracing::debug!(
-                "blockchain_cache: invalidated account {} ({} usage keys)",
-                account_api_key_hash,
-                usage_keys.len()
-            );
-        }
-        Err(e) => {
-            tracing::warn!(
-                "blockchain_cache: failed to list usage keys for account {account_api_key_hash}: {e}. \
-                 Usage-key cache entries may be stale; hot grants can persist indefinitely."
-            );
-        }
+/// Invalidate cached entries for an entire account by master hash without
+/// advancing a block watermark.
+pub fn invalidate_for_account_hash(account_api_key_hash: U256) {
+    invalidate_for_account_hash_at_block(account_api_key_hash, None);
+}
+
+/// Bump the global cache epoch and require all subsequent refills to observe a
+/// block at or after `min_block`.
+///
+/// Called once when the account-event listener establishes its initial block
+/// cursor (clearing any grants warmed before event monitoring came online) and
+/// if an unreplayable outage gap occurs.
+pub fn bump_global_epoch(min_block: Option<u64>) {
+    if let Some(cache) = get() {
+        cache.bump_global_epoch_internal(min_block);
     }
 }
 
-/// Invalidate cached permission entries for the given API key.
-///
-/// Prefer `invalidate_for_account` for group/action/PKP mutations, which also
-/// invalidates usage keys under the same account.
+/// Current monotonic invalidation bump sequence (0 if cache not initialized).
+pub fn current_bump_seq() -> u64 {
+    get().map_or(0, BlockchainCache::current_bump_seq)
+}
+
+/// Bump the global cache epoch and reset stale watermarks to `block` on a
+/// confirmed deep reorg or chain reset, preserving any mutations committed
+/// after `preserve_after_seq`.
+pub fn reset_global_epoch_preserving(block: u64, preserve_after_seq: u64) {
+    if let Some(cache) = get() {
+        cache.reset_global_epoch_preserving_internal(block, preserve_after_seq);
+    }
+}
+
+/// Bump the global cache epoch and reset all watermarks to `block` on a
+/// confirmed deep reorg or chain reset.
+pub fn reset_global_epoch(block: u64) {
+    reset_global_epoch_preserving(block, u64::MAX);
+}
+
+/// Invalidate cached entries for the given raw API key at `min_block`.
+pub fn invalidate_for_key_at_block(api_key: &str, min_block: Option<u64>) {
+    if let Some(cache) = get() {
+        let hash = crate::utils::parse_with_hash::api_key_hash(api_key);
+        cache.bump_key(hash, min_block);
+    }
+}
+
+/// Invalidate cached entries for the given raw API key.
 pub fn invalidate_for_key(api_key: &str) {
-    if let Some(cache) = get() {
-        let hash = crate::utils::parse_with_hash::api_key_hash(api_key).to_string();
-        cache.bump_generation(&hash);
-    }
+    invalidate_for_key_at_block(api_key, None);
 }
 
-/// Invalidate cached permission entries for an entire account: the calling key
-/// and all usage keys returned by `list_api_keys`.
+/// Invalidate cached entries for an entire account after a local HTTP mutation,
+/// preferring the authoritative `receipt_master_hash` decoded directly from
+/// the mined transaction's receipt logs (0 extra RPCs even for cold usage keys).
 ///
-/// Fetches usage key hashes via a chain call to `list_api_keys`, and seeds
-/// each listed key's grant deadline from the same call. Call after
-/// group/action/PKP mutations where any key under the account could be affected.
-/// Those do not change usage keys' expirations (usage-key mutations call
-/// [`invalidate_for_keys`]), so every listed key is seeded.
-///
-/// **Limitation:** If the caller authenticates with a usage key (not the master
-/// key), the master key's cached entries are NOT invalidated here because the
-/// contract does not expose a `resolveToMaster` view. The event listener can
-/// invalidate the master independently; without that, hot master grants can
-/// remain stale indefinitely.
-pub async fn invalidate_for_account(api_key: &str) {
+/// If `min_block` is `None` (a pathological RPC omitted the receipt height),
+/// affected hashes are also placed into a short uncacheable window so a stale
+/// pre-mutation refill cannot be pinned for 5 minutes.
+pub async fn invalidate_for_account_with_receipt(
+    api_key: &str,
+    min_block: Option<u64>,
+    receipt_master_hash: Option<U256>,
+) {
     let Some(cache) = get() else { return };
-
-    // Always bump the calling key (master or usage).
     let caller_hash = crate::utils::parse_with_hash::api_key_hash(api_key);
-    cache.bump_generation(&caller_hash.to_string());
-    let bumps_before = cache.bump_count();
+    let uncacheable_until = if min_block.is_none() {
+        Some(Instant::now() + UNCACHEABLE_FALLBACK_WINDOW)
+    } else {
+        None
+    };
 
-    // Fetch all usage keys under this account and bump each one.
-    // list_api_keys resolves both master and usage keys to the correct account.
-    match super::list_api_keys(api_key, U256::ZERO, U256::from(1000u64)).await {
-        Ok(usage_keys) => {
-            let listed: Vec<(U256, U256)> = usage_keys
-                .iter()
-                .map(|uk| (uk.apiKeyHash, uk.expiration))
-                .collect();
-            cache
-                .bump_and_seed_deadlines(&listed, Some(caller_hash), &HashSet::new(), bumps_before)
-                .await;
-            tracing::debug!(
-                "blockchain_cache: invalidated account ({} usage keys)",
-                usage_keys.len()
+    if let Some(master_hash) = receipt_master_hash.filter(|m| !m.is_zero()) {
+        cache.bump_account_and_caller(master_hash, caller_hash, min_block, uncacheable_until, true);
+        return;
+    }
+
+    if let Some(master_hash) = cache.known_master(caller_hash) {
+        if master_hash == caller_hash {
+            cache.bump_account_with_uncacheable(master_hash, min_block, uncacheable_until);
+        } else {
+            // Bump both master and caller without clearing `caller -> master`,
+            // so subsequent mutations by the same usage key stay on the 0-RPC
+            // fast path.
+            cache.bump_account_and_caller(
+                master_hash,
+                caller_hash,
+                min_block,
+                uncacheable_until,
+                false,
             );
         }
+        return;
+    }
+
+    // Always invalidate `caller_hash` immediately without recording a
+    // self-mapping: if `resolveToMaster` below fails or hits a lagging replica,
+    // we must not poison `key_to_master` with `caller -> caller`.
+    cache.bump_hash_keep_mapping(caller_hash, min_block, uncacheable_until);
+    let pre = cache.snapshot(caller_hash);
+
+    // If the caller is actually a cold usage key and the receipt did not carry
+    // a decoded account event, resolve its owning master and record the mapping
+    // only if `caller_hash` was not concurrently modified while in flight.
+    match super::resolve_to_master_by_hash(caller_hash).await {
+        Ok(Some(master_hash)) => {
+            cache.apply_resolved_master(
+                caller_hash,
+                master_hash,
+                pre.key_gen,
+                pre.global_epoch,
+                min_block,
+                uncacheable_until,
+            );
+        }
+        Ok(None) => {}
         Err(e) => {
-            tracing::warn!(
-                "blockchain_cache: failed to list usage keys for invalidation: {e}. \
-                 Usage key cache entries may be stale; hot grants can persist indefinitely."
+            tracing::debug!(
+                caller_hash = %caller_hash,
+                "blockchain_cache: resolveToMaster fallback failed during local invalidation: {e:#}; \
+                 event listener will invalidate the master hash on next poll"
             );
         }
     }
 }
 
-/// Invalidate cached permission entries for both a master key and a usage key.
+/// Invalidate cached entries for an entire account after a local HTTP mutation
+/// without receipt-decoded event logs.
+pub async fn invalidate_for_account_at_block(api_key: &str, min_block: Option<u64>) {
+    invalidate_for_account_with_receipt(api_key, min_block, None).await;
+}
+
+/// Invalidate cached entries for an entire account after a local HTTP mutation
+/// without a block watermark.
+pub async fn invalidate_for_account(api_key: &str) {
+    invalidate_for_account_at_block(api_key, None).await;
+}
+
+/// Invalidate cached entries for a usage API key after a local usage-key
+/// mutation (`setUsageApiKey` / `removeUsageApiKey`).
 ///
-/// Call after usage-API-key mutations where both keys' cached entries may be stale.
-/// Uses `usage_api_key_to_hash` for the usage key to handle both raw keys and
-/// pre-computed hashes consistently with the on-chain mutation path.
-pub fn invalidate_for_keys(master_api_key: &str, usage_api_key: &str) {
+/// Only the affected usage key is bumped (not the parent master account), so
+/// creating, updating, or revoking one usage key does not flush unrelated
+/// sibling usage keys in the same account. If `min_block` is `None`, the key
+/// is kept uncacheable briefly so a lagging refill cannot stick.
+pub fn invalidate_for_usage_key_at_block(usage_api_key: &str, min_block: Option<u64>) {
     if let Some(cache) = get() {
-        let master_hash = crate::utils::parse_with_hash::api_key_hash(master_api_key).to_string();
-        let usage_hash =
-            crate::utils::parse_with_hash::usage_api_key_to_hash(usage_api_key).to_string();
-        cache.bump_generation(&master_hash);
-        if usage_hash != master_hash {
-            cache.bump_generation(&usage_hash);
-        }
+        let usage_hash = crate::utils::parse_with_hash::usage_api_key_to_hash(usage_api_key);
+        let uncacheable_until = if min_block.is_none() {
+            Some(Instant::now() + UNCACHEABLE_FALLBACK_WINDOW)
+        } else {
+            None
+        };
+        cache.bump_key_with_uncacheable(usage_hash, min_block, uncacheable_until);
     }
 }
 
@@ -803,7 +1958,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn test_cache() -> BlockchainCache {
-        BlockchainCache::new()
+        BlockchainCache::with_retry_backoffs([Duration::ZERO; STALE_READ_MAX_ATTEMPTS - 1])
     }
 
     fn addr_from_low_u64(n: u64) -> Address {
@@ -812,34 +1967,522 @@ mod tests {
         Address::from(bytes)
     }
 
-    /// A result for a key that never expires.
     fn cached<T>(result: T) -> CachedPermission<T> {
-        CachedPermission::new(result, GrantDeadline::Never)
+        CachedPermission::with_meta(
+            result,
+            GrantDeadline::Never,
+            CachedMeta {
+                key_gen: 0,
+                master_hash: U256::from(1u64),
+                master_gen: 0,
+                global_epoch: 0,
+            },
+        )
     }
 
-    /// A result for a key that expires at `deadline` (time since the epoch).
     fn expiring<T>(result: T, deadline: Duration) -> CachedPermission<T> {
-        CachedPermission::new(result, GrantDeadline::At(deadline))
+        CachedPermission::with_meta(
+            result,
+            GrantDeadline::At(deadline),
+            CachedMeta {
+                key_gen: 0,
+                master_hash: U256::from(1u64),
+                master_gen: 0,
+                global_epoch: 0,
+            },
+        )
     }
 
-    // ── Generation counter ──────────────────────────────────────────
+    fn meta_read<T>(value: T, master: U256, expiration: u64, block: u64) -> MetaRead<T> {
+        MetaRead {
+            value,
+            master_hash: master,
+            expiration: U256::from(expiration),
+            block_number: block,
+        }
+    }
+
+    // ── Generation counters & master-keyed invalidation ──────────────
+
+    #[test]
+    fn generation_starts_at_zero_and_increments_per_hash() {
+        let cache = test_cache();
+        let (a, b, c) = (U256::from(1u64), U256::from(2u64), U256::from(3u64));
+        assert_eq!(cache.generation(a), 0);
+        cache.bump_key(a, Some(10));
+        cache.bump_key(a, Some(12));
+        cache.bump_key(b, Some(5));
+        assert_eq!(cache.generation(a), 2);
+        assert_eq!(cache.min_block(a), 12);
+        assert_eq!(cache.generation(b), 1);
+        assert_eq!(cache.min_block(b), 5);
+        assert_eq!(cache.generation(c), 0);
+        // Min block is monotonic: an older block never lowers the watermark.
+        cache.bump_key(a, Some(8));
+        assert_eq!(cache.min_block(a), 12);
+    }
+
+    #[test]
+    fn wrapping_add_at_u64_max() {
+        let cache = test_cache();
+        let h = U256::from(999u64);
+        cache.write_state().generations.insert(
+            h,
+            GenState {
+                generation: u64::MAX,
+                min_block: 0,
+                last_bump_seq: 0,
+                uncacheable_until: None,
+            },
+        );
+        cache.bump_key(h, None);
+        assert_eq!(cache.generation(h), 0);
+    }
+
+    #[tokio::test]
+    async fn master_bump_invalidates_arbitrary_number_of_usage_keys_in_o1() {
+        // Account invalidation requires zero `listApiKeys` RPCs and invalidates
+        // usage keys well past 1,000 while leaving unrelated accounts warm.
+        let cache = test_cache();
+        let master = U256::from(0xAAAu64);
+        let other_master = U256::from(0xBBBu64);
+        let cid = U256::from(42u64);
+        let wallet = addr_from_low_u64(0x1234);
+
+        // Warm 1,200 usage keys under `master` (past the old 1,000-key page cap)
+        // plus one key under `other_master`.
+        for i in 1..=1_200u64 {
+            let usage = U256::from(10_000 + i);
+            let allowed = cache
+                .execute_action(
+                    usage,
+                    cid,
+                    || async move { Ok(meta_read(true, master, 0, 100)) },
+                )
+                .await
+                .unwrap();
+            assert!(allowed);
+        }
+        let tail_key = U256::from(11_200u64);
+        assert_eq!(
+            cache
+                .wallet_derivation(tail_key, wallet, || async move {
+                    Ok(meta_read(U256::from(77u64), master, 0, 100))
+                })
+                .await
+                .unwrap(),
+            U256::from(77u64)
+        );
+        let protected = (addr_from_low_u64(1), addr_from_low_u64(2));
+        assert_eq!(
+            cache
+                .protected_wallets(tail_key, || async move {
+                    Ok(meta_read(protected, master, 0, 100))
+                })
+                .await
+                .unwrap(),
+            protected
+        );
+
+        let unrelated_key = U256::from(99_999u64);
+        assert!(
+            cache
+                .execute_action(unrelated_key, cid, || async move {
+                    Ok(meta_read(true, other_master, 0, 100))
+                })
+                .await
+                .unwrap()
+        );
+
+        // Single O(1) in-memory bump on `master` at block 105.
+        cache.bump_account(master, Some(105));
+
+        // First key AND tail key #1,200 both miss and re-fetch across all caches.
+        for usage in [U256::from(10_001u64), tail_key] {
+            let fetched = AtomicUsize::new(0);
+            let allowed = cache
+                .execute_action(usage, cid, || {
+                    fetched.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok(meta_read(false, master, 0, 105)) }
+                })
+                .await
+                .unwrap();
+            assert!(!allowed);
+            assert_eq!(fetched.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(
+            cache
+                .wallet_derivation(tail_key, wallet, || async move {
+                    Ok(meta_read(U256::ZERO, master, 0, 105))
+                })
+                .await
+                .unwrap(),
+            U256::ZERO
+        );
+        let updated_protected = (addr_from_low_u64(3), addr_from_low_u64(2));
+        assert_eq!(
+            cache
+                .protected_wallets(tail_key, || async move {
+                    Ok(meta_read(updated_protected, master, 0, 105))
+                })
+                .await
+                .unwrap(),
+            updated_protected
+        );
+
+        // Unrelated account stays warm (0 fetches).
+        assert!(
+            cache
+                .execute_action(unrelated_key, cid, || async move {
+                    anyhow::bail!("unrelated account must stay warm")
+                })
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_key_bump_keeps_sibling_usage_keys_warm() {
+        let cache = test_cache();
+        let master = U256::from(1u64);
+        let usage_a = U256::from(10u64);
+        let usage_b = U256::from(20u64);
+        let cid = U256::from(99u64);
+
+        for u in [usage_a, usage_b] {
+            assert!(
+                cache
+                    .execute_action(u, cid, || async move { Ok(meta_read(true, master, 0, 50)) })
+                    .await
+                    .unwrap()
+            );
+        }
+
+        // Revoking `usage_a` bumps only `usage_a`, leaving `usage_b` warm.
+        cache.bump_key(usage_a, Some(51));
+
+        assert!(
+            !cache
+                .execute_action(usage_a, cid, || async move {
+                    Ok(meta_read(false, master, 0, 51))
+                })
+                .await
+                .unwrap()
+        );
+        assert!(
+            cache
+                .execute_action(usage_b, cid, || async move {
+                    anyhow::bail!("sibling usage key must remain cached")
+                })
+                .await
+                .unwrap()
+        );
+    }
+
+    // ── Block-watermark freshness ───────────────────────────────────
+
+    #[tokio::test]
+    async fn lagging_rpc_behind_invalidation_watermark_is_rejected_and_retried() {
+        // After revocation at block 1000, a lagging RPC returning
+        // `(true, block=999)` must NEVER be cached or served.
+        let cache = test_cache();
+        let master = U256::from(1u64);
+        let usage = U256::from(2u64);
+        let cid = U256::from(3u64);
+        let wallet = addr_from_low_u64(0xbeef);
+
+        // Warm grant at block 999.
+        assert!(
+            cache
+                .use_wallet(usage, cid, wallet, || async move {
+                    Ok(meta_read(true, master, 0, 999))
+                })
+                .await
+                .unwrap()
+        );
+
+        // Account revocation mined at block 1000.
+        cache.bump_account(master, Some(1000));
+
+        // First two attempts hit lagging replicas at blocks 998 and 999; third
+        // attempt hits a caught-up replica at block 1000 returning `false`.
+        let responses = Mutex::new(vec![
+            meta_read(true, master, 0, 998),
+            meta_read(true, master, 0, 999),
+            meta_read(false, master, 0, 1000),
+        ]);
+        let allowed = cache
+            .use_wallet(usage, cid, wallet, || {
+                let next = responses.lock().unwrap().remove(0);
+                async move { Ok(next) }
+            })
+            .await
+            .unwrap();
+        assert!(!allowed, "caught-up denial must win over lagging true");
+        assert!(responses.lock().unwrap().is_empty());
+
+        // Subsequent hit serves the cached fresh denial without touching RPC.
+        assert!(
+            !cache
+                .use_wallet(usage, cid, wallet, || async move {
+                    anyhow::bail!("fresh denial should be cached")
+                })
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_lagging_rpc_fails_closed_without_caching() {
+        // If every retry stays behind `min_block`, fail closed and cache nothing.
+        let cache = test_cache();
+        let master = U256::from(10u64);
+        let usage = U256::from(20u64);
+        let cid = U256::from(30u64);
+
+        cache.bump_account(master, Some(500));
+
+        let attempts = AtomicUsize::new(0);
+        let err = cache
+            .execute_action(usage, cid, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(meta_read(true, master, 0, 499)) }
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("temporarily lagging behind recent account update"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), STALE_READ_MAX_ATTEMPTS);
+
+        // Nothing was cached under the new generation; once the RPC catches up
+        // to block 500, the next call succeeds with fresh state.
+        let allowed = cache
+            .execute_action(usage, cid, || async move {
+                Ok(meta_read(false, master, 0, 500))
+            })
+            .await
+            .unwrap();
+        assert!(!allowed);
+    }
+
+    #[tokio::test]
+    async fn shortened_expiration_cannot_be_reverted_by_later_group_invalidation() {
+        // UsageApiKeySet shortens expiration at block 200, then an unrelated
+        // group event bumps the account at block 205. Any lagging refill with
+        // block < 205 (e.g. block 199 with the old later expiry) is rejected;
+        // the fresh refill at block 205 stores the shortened deadline.
+        let cache = test_cache();
+        let master = U256::from(100u64);
+        let usage = U256::from(200u64);
+        let cid = U256::from(300u64);
+        let now_secs = unix_now().as_secs();
+        let old_exp = now_secs + 3_600;
+        let shortened_exp = now_secs + 60;
+
+        // Warm with old long expiration at block 199.
+        assert!(
+            cache
+                .execute_action(usage, cid, || async move {
+                    Ok(meta_read(true, master, old_exp, 199))
+                })
+                .await
+                .unwrap()
+        );
+
+        // Key expiration shortened at block 200, then group event at block 205.
+        cache.bump_key(usage, Some(200));
+        cache.bump_account(master, Some(205));
+
+        let responses = Mutex::new(vec![
+            meta_read(true, master, old_exp, 199),
+            meta_read(true, master, shortened_exp, 205),
+        ]);
+        assert!(
+            cache
+                .execute_action(usage, cid, || {
+                    let next = responses.lock().unwrap().remove(0);
+                    async move { Ok(next) }
+                })
+                .await
+                .unwrap()
+        );
+
+        let key = cache.execute_action_key(usage, cid);
+        let stored = cache.execute_action.get(&key).await.unwrap();
+        assert_eq!(
+            stored.deadline,
+            GrantDeadline::At(Duration::from_secs(shortened_exp))
+        );
+    }
+
+    #[tokio::test]
+    async fn in_flight_same_block_invalidation_retries_instead_of_caching_stale() {
+        // Covers the Flashblocks / same-block in-flight invalidation race:
+        // even when the RPC reports the same block number as the invalidation,
+        // a generation bump while the RPC is in flight triggers a clean retry.
+        let cache = &test_cache();
+        let master = U256::from(7u64);
+        let usage = U256::from(8u64);
+        let cid = U256::from(9u64);
+
+        let calls = AtomicUsize::new(0);
+        let allowed = cache
+            .execute_action(usage, cid, || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        // Invalidation happens in-flight at the exact same block.
+                        cache.bump_account(master, Some(100));
+                        Ok(meta_read(true, master, 0, 100))
+                    } else {
+                        Ok(meta_read(false, master, 0, 100))
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert!(!allowed);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn global_epoch_bump_invalidates_all_accounts_and_sets_floor_block() {
+        // Cold-boot sync or unreplayable gap clears all pre-existing warm
+        // grants and requires refills at >= head block.
+        let cache = test_cache();
+        let (m1, u1) = (U256::from(1u64), U256::from(11u64));
+        let (m2, u2) = (U256::from(2u64), U256::from(22u64));
+        let cid = U256::from(5u64);
+
+        for (m, u) in [(m1, u1), (m2, u2)] {
+            assert!(
+                cache
+                    .execute_action(u, cid, || async move { Ok(meta_read(true, m, 0, 50)) })
+                    .await
+                    .unwrap()
+            );
+        }
+
+        cache.bump_global_epoch_internal(Some(100));
+
+        // Lagging block 99 rejected; block 100 accepted for both accounts.
+        let responses = Mutex::new(vec![
+            meta_read(true, m1, 0, 99),
+            meta_read(false, m1, 0, 100),
+        ]);
+        assert!(
+            !cache
+                .execute_action(u1, cid, || {
+                    let next = responses.lock().unwrap().remove(0);
+                    async move { Ok(next) }
+                })
+                .await
+                .unwrap()
+        );
+        assert!(
+            !cache
+                .execute_action(u2, cid, || async move { Ok(meta_read(false, m2, 0, 100)) })
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_first_read_with_prior_master_bumps_warms_canonical_key() {
+        // If `master` already had gen=3 before `usage` was ever seen, `usage`'s
+        // first call discovers `master`, warms the canonical (master_gen=3) key,
+        // and the second call hits with zero extra RPCs.
+        let cache = test_cache();
+        let master = U256::from(100u64);
+        let usage = U256::from(101u64);
+        let cid = U256::from(102u64);
+
+        cache.bump_account(master, Some(10));
+        cache.bump_account(master, Some(11));
+        cache.bump_account(master, Some(12));
+
+        let fetches = AtomicUsize::new(0);
+        assert!(
+            cache
+                .execute_action(usage, cid, || {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok(meta_read(true, master, 0, 12)) }
+                })
+                .await
+                .unwrap()
+        );
+        assert!(
+            cache
+                .execute_action(usage, cid, || {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    async move { anyhow::bail!("second call must hit canonical key") }
+                })
+                .await
+                .unwrap()
+        );
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn key_to_master_eviction_still_enforces_master_invalidation_on_hit() {
+        // Even if `key_to_master` is cleared, hit-time verification against
+        // `CachedMeta` still catches a master bump.
+        let cache = test_cache();
+        let master = U256::from(50u64);
+        let usage = U256::from(51u64);
+        let cid = U256::from(52u64);
+
+        assert!(
+            cache
+                .execute_action(
+                    usage,
+                    cid,
+                    || async move { Ok(meta_read(true, master, 0, 10)) }
+                )
+                .await
+                .unwrap()
+        );
+        // Simulate clearing `key_to_master`, then bump `master`.
+        cache.write_state().key_to_master.clear();
+        cache.bump_account(master, Some(11));
+
+        // Lookup builds key with master_gen=0, hits the old entry, sees
+        // `meta.master_gen (0) != current (1)`, invalidates, and refetches.
+        let allowed = cache
+            .execute_action(
+                usage,
+                cid,
+                || async move { Ok(meta_read(false, master, 0, 11)) },
+            )
+            .await
+            .unwrap();
+        assert!(!allowed);
+    }
 
     #[tokio::test]
     async fn protected_wallets_hit_invalidation_and_failed_fill() {
-        let cache = BlockchainCache::new();
-        let hash = U256::from(42);
+        let cache = test_cache();
+        let master = U256::from(40u64);
+        let usage = U256::from(42u64);
         let original = (Address::repeat_byte(1), Address::repeat_byte(2));
         let updated = (Address::repeat_byte(3), original.1);
+
         assert_eq!(
             cache
-                .protected_wallets(hash, async { Ok(original) })
+                .protected_wallets(
+                    usage,
+                    || async move { Ok(meta_read(original, master, 0, 10)) }
+                )
                 .await
                 .unwrap(),
             original
         );
         assert_eq!(
             cache
-                .protected_wallets(hash, async {
+                .protected_wallets(usage, || async move {
                     panic!("warm protected-wallet lookup must not fetch")
                 })
                 .await
@@ -847,376 +2490,37 @@ mod tests {
             original
         );
 
-        cache.bump_generation(&hash.to_string());
+        // Master account invalidation invalidates the usage key's protected wallets.
+        cache.bump_account(master, Some(11));
         assert!(
             cache
-                .protected_wallets(hash, async { anyhow::bail!("billing RPC failed") })
+                .protected_wallets(usage, || async move { anyhow::bail!("billing RPC failed") })
                 .await
                 .is_err()
         );
+        // Lagging block 10 is rejected; block 11 succeeds.
+        let responses = Mutex::new(vec![
+            meta_read(original, master, 0, 10),
+            meta_read(updated, master, 0, 11),
+        ]);
         assert_eq!(
             cache
-                .protected_wallets(hash, async { Ok(updated) })
-                .await
-                .unwrap(),
-            updated
-        );
-        assert!(
-            cache
-                .protected_wallets(U256::from(43), async {
-                    anyhow::bail!("another account must not reuse the pair")
+                .protected_wallets(usage, || {
+                    let next = responses.lock().unwrap().remove(0);
+                    async move { Ok(next) }
                 })
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn protected_wallets_invalidation_during_fill_does_not_repopulate_new_generation() {
-        let cache = BlockchainCache::new();
-        let hash = U256::from(42);
-        let original = (Address::repeat_byte(1), Address::repeat_byte(2));
-        let updated = (Address::repeat_byte(3), original.1);
-        // A request already in flight can finish against the old generation,
-        // but subsequent requests must fetch the new roles.
-        assert_eq!(
-            cache
-                .protected_wallets(hash, async {
-                    cache.bump_generation(&hash.to_string());
-                    Ok(original)
-                })
-                .await
-                .unwrap(),
-            original
-        );
-        assert_eq!(
-            cache
-                .protected_wallets(hash, async { Ok(updated) })
                 .await
                 .unwrap(),
             updated
         );
     }
 
-    #[test]
-    fn generation_starts_at_zero() {
-        let cache = test_cache();
-        assert_eq!(cache.generation("anything"), 0);
-    }
-
-    #[test]
-    fn bump_generation_increments() {
-        let cache = test_cache();
-        cache.bump_generation("key1");
-        assert_eq!(cache.generation("key1"), 1);
-        cache.bump_generation("key1");
-        assert_eq!(cache.generation("key1"), 2);
-    }
-
-    #[test]
-    fn bump_generation_is_per_key() {
-        let cache = test_cache();
-        cache.bump_generation("key_a");
-        cache.bump_generation("key_a");
-        cache.bump_generation("key_b");
-        assert_eq!(cache.generation("key_a"), 2);
-        assert_eq!(cache.generation("key_b"), 1);
-        assert_eq!(cache.generation("key_c"), 0);
-    }
-
-    #[test]
-    fn wrapping_add_at_u64_max() {
-        let cache = test_cache();
-        cache
-            .generations
-            .write()
-            .unwrap()
-            .insert("overflow".to_string(), u64::MAX);
-        cache.bump_generation("overflow");
-        assert_eq!(cache.generation("overflow"), 0);
-    }
-
-    // ── Key generation ──────────────────────────────────────────────
-
-    #[test]
-    fn execute_action_key_format() {
-        let cache = test_cache();
-        let hash = U256::from(42u64);
-        let cid = U256::from(99u64);
-        let key = cache.execute_action_key(hash, cid);
-        assert_eq!(key, "42:g0:99");
-    }
-
-    #[test]
-    fn use_wallet_key_format() {
-        let cache = test_cache();
-        let hash = U256::from(42u64);
-        let cid = U256::from(99u64);
-        let wallet = addr_from_low_u64(0xdead);
-        let key = cache.use_wallet_key(hash, cid, wallet);
-        assert!(key.starts_with("42:g0:99:"));
-        assert!(key.contains("0x000000000000000000000000000000000000dead"));
-    }
-
-    #[test]
-    fn execute_and_wallet_key_has_ew_discriminator() {
-        let cache = test_cache();
-        let hash = U256::from(1u64);
-        let cid = U256::from(2u64);
-        let wallet = Address::ZERO;
-        let key = cache.execute_and_wallet_key(hash, cid, wallet);
-        assert!(
-            key.contains(":ew:"),
-            "key should contain :ew: discriminator, got: {key}"
-        );
-    }
-
-    #[test]
-    fn key_changes_after_bump() {
-        let cache = test_cache();
-        let hash = U256::from(42u64);
-        let cid = U256::from(99u64);
-
-        let key_before = cache.execute_action_key(hash, cid);
-        assert!(key_before.contains(":g0:"));
-
-        cache.bump_generation(&hash.to_string());
-
-        let key_after = cache.execute_action_key(hash, cid);
-        assert!(key_after.contains(":g1:"));
-        assert_ne!(key_before, key_after);
-    }
-
-    #[test]
-    fn grant_deadline_key_follows_generation() {
-        let cache = test_cache();
-        let hash = U256::from(42u64);
-        assert_eq!(cache.grant_deadline_key(hash), "42:g0:dl");
-        cache.bump_generation(&hash.to_string());
-        assert_eq!(cache.grant_deadline_key(hash), "42:g1:dl");
-    }
-
-    // ── Cache hit / miss with generation ────────────────────────────
-
-    #[tokio::test]
-    async fn cache_hit_returns_stored_value() {
-        let cache = test_cache();
-        let hash = U256::from(10u64);
-        let cid = U256::from(20u64);
-
-        let key = cache.execute_action_key(hash, cid);
-        cache.execute_action.insert(key.clone(), cached(true)).await;
-
-        // Same key should hit
-        let key2 = cache.execute_action_key(hash, cid);
-        assert_eq!(key, key2);
-        assert_eq!(cache.execute_action.get(&key2).await, Some(cached(true)));
-    }
-
-    #[tokio::test]
-    async fn cache_miss_after_invalidation() {
-        let cache = test_cache();
-        let hash = U256::from(10u64);
-        let cid = U256::from(20u64);
-
-        // Populate cache
-        let key = cache.execute_action_key(hash, cid);
-        cache.execute_action.insert(key.clone(), cached(true)).await;
-
-        // Bump generation
-        cache.bump_generation(&hash.to_string());
-
-        // New key should be different — cache miss
-        let new_key = cache.execute_action_key(hash, cid);
-        assert_ne!(key, new_key);
-        assert_eq!(cache.execute_action.get(&new_key).await, None);
-
-        // Old key entry still exists (evicted by TTL later)
-        assert_eq!(cache.execute_action.get(&key).await, Some(cached(true)));
-    }
-
-    #[tokio::test]
-    async fn invalidation_is_per_account() {
-        let cache = test_cache();
-        let hash_a = U256::from(100u64);
-        let hash_b = U256::from(200u64);
-        let cid = U256::from(50u64);
-
-        // Populate both accounts
-        let key_a = cache.execute_action_key(hash_a, cid);
-        let key_b = cache.execute_action_key(hash_b, cid);
-        cache
-            .execute_action
-            .insert(key_a.clone(), cached(true))
-            .await;
-        cache
-            .execute_action
-            .insert(key_b.clone(), cached(false))
-            .await;
-
-        // Invalidate only account A
-        cache.bump_generation(&hash_a.to_string());
-
-        // Account A key changed (miss)
-        let new_key_a = cache.execute_action_key(hash_a, cid);
-        assert_ne!(key_a, new_key_a);
-        assert_eq!(cache.execute_action.get(&new_key_a).await, None);
-
-        // Account B key unchanged (still hits)
-        let new_key_b = cache.execute_action_key(hash_b, cid);
-        assert_eq!(key_b, new_key_b);
-        assert_eq!(
-            cache.execute_action.get(&new_key_b).await,
-            Some(cached(false))
-        );
-    }
-
-    // ── use_wallet and execute_and_wallet caches ────────────────────
-
-    #[tokio::test]
-    async fn use_wallet_cache_hit_and_invalidation() {
-        let cache = test_cache();
-        let hash = U256::from(5u64);
-        let cid = U256::from(6u64);
-        let wallet = addr_from_low_u64(0xbeef);
-
-        let key = cache.use_wallet_key(hash, cid, wallet);
-        cache.use_wallet.insert(key.clone(), cached(true)).await;
-        assert_eq!(cache.use_wallet.get(&key).await, Some(cached(true)));
-
-        cache.bump_generation(&hash.to_string());
-        let new_key = cache.use_wallet_key(hash, cid, wallet);
-        assert_ne!(key, new_key);
-        assert_eq!(cache.use_wallet.get(&new_key).await, None);
-    }
-
-    #[tokio::test]
-    async fn execute_and_wallet_cache_hit_and_invalidation() {
-        let cache = test_cache();
-        let hash = U256::from(7u64);
-        let cid = U256::from(8u64);
-        let wallet = addr_from_low_u64(0xcafe);
-
-        let key = cache.execute_and_wallet_key(hash, cid, wallet);
-        cache
-            .execute_and_wallet
-            .insert(key.clone(), cached((true, false)))
-            .await;
-        assert_eq!(
-            cache.execute_and_wallet.get(&key).await,
-            Some(cached((true, false)))
-        );
-
-        cache.bump_generation(&hash.to_string());
-        let new_key = cache.execute_and_wallet_key(hash, cid, wallet);
-        assert_eq!(cache.execute_and_wallet.get(&new_key).await, None);
-    }
-
-    // ── wallet_derivation cache ──────────────────────────────────────
-
-    #[test]
-    fn wallet_derivation_key_has_wd_discriminator() {
-        let cache = test_cache();
-        let hash = U256::from(1u64);
-        let wallet = addr_from_low_u64(0xdead);
-        let key = cache.wallet_derivation_key(hash, wallet);
-        assert!(
-            key.contains(":wd:"),
-            "key should contain :wd: discriminator, got: {key}"
-        );
-    }
-
-    #[tokio::test]
-    async fn wallet_derivation_cache_hit_and_invalidation() {
-        let cache = test_cache();
-        let hash = U256::from(5u64);
-        let wallet = addr_from_low_u64(0xbeef);
-
-        let key = cache.wallet_derivation_key(hash, wallet);
-        cache
-            .wallet_derivation
-            .insert(key.clone(), U256::from(42u64))
-            .await;
-        assert_eq!(
-            cache.wallet_derivation.get(&key).await,
-            Some(U256::from(42u64))
-        );
-
-        cache.bump_generation(&hash.to_string());
-        let new_key = cache.wallet_derivation_key(hash, wallet);
-        assert_ne!(key, new_key);
-        assert_eq!(cache.wallet_derivation.get(&new_key).await, None);
-    }
-
-    // ── try_get_with integration ────────────────────────────────────
-
-    #[tokio::test]
-    async fn try_get_with_populates_on_miss() {
-        let cache = test_cache();
-        let hash = U256::from(1u64);
-        let cid = U256::from(2u64);
-        let key = cache.execute_action_key(hash, cid);
-
-        // Cache miss triggers the closure
-        let result = cache
-            .execute_action
-            .try_get_with(key.clone(), async { Ok::<_, anyhow::Error>(cached(true)) })
-            .await
-            .unwrap();
-        assert!(result.result);
-
-        // Second call should hit the cache (no closure needed)
-        let result2 = cache
-            .execute_action
-            .try_get_with(key, async {
-                Err::<CachedPermission<bool>, anyhow::Error>(anyhow::anyhow!(
-                    "should not be called on cache hit"
-                ))
-            })
-            .await
-            .expect("should have been a cache hit");
-        assert!(result2.result);
-    }
-
-    #[tokio::test]
-    async fn try_get_with_misses_after_generation_bump() {
-        let cache = test_cache();
-        let hash = U256::from(1u64);
-        let cid = U256::from(2u64);
-
-        // Populate via try_get_with
-        let key = cache.execute_action_key(hash, cid);
-        cache
-            .execute_action
-            .try_get_with(key, async { Ok::<_, anyhow::Error>(cached(true)) })
-            .await
-            .unwrap();
-
-        // Bump generation
-        cache.bump_generation(&hash.to_string());
-
-        // New key produces a miss, closure runs
-        let new_key = cache.execute_action_key(hash, cid);
-        let mut closure_called = false;
-        let result = cache
-            .execute_action
-            .try_get_with(new_key, async {
-                closure_called = true;
-                Ok::<_, anyhow::Error>(cached(false)) // different value proves it re-fetched
-            })
-            .await
-            .unwrap();
-        assert!(
-            closure_called,
-            "closure should run on cache miss after bump"
-        );
-        assert!(!result.result, "should return the newly fetched value");
-    }
+    // ── Per-entry expiry policy & deadlines ─────────────────────────
 
     #[test]
     fn permission_reads_extend_only_grants() {
         let now = Instant::now();
-        let key = "permission".to_string();
+        let key = 0u64;
         let remaining = Some(Duration::from_secs(7));
         assert_eq!(
             PermissionExpiry.expire_after_read(&key, &cached(true), now, remaining, now),
@@ -1231,7 +2535,7 @@ mod tests {
     #[test]
     fn pair_permission_reads_extend_only_complete_grants() {
         let now = Instant::now();
-        let key = "permission-pair".to_string();
+        let key = 0u64;
         let remaining = Some(Duration::from_secs(7));
         for value in [(true, true), (true, false), (false, true), (false, false)] {
             assert_eq!(
@@ -1245,72 +2549,28 @@ mod tests {
         }
     }
 
-    // ── Per-entry expiry policy ──────────────────────────────────────
-
     #[test]
-    fn permission_ttl_is_full_for_authorized() {
-        assert_eq!(
-            permission_ttl(true),
-            Duration::from_secs(CACHE_TTL_SECS),
-            "authorized results should keep the full TTL"
-        );
-    }
-
-    #[test]
-    fn permission_ttl_is_short_for_denied() {
-        assert_eq!(
-            permission_ttl(false),
-            Duration::from_secs(NEGATIVE_CACHE_TTL_SECS),
-            "denied results should expire quickly so out-of-band on-chain \
-             grants (ChainSecured) are picked up without waiting out the TTL"
-        );
-    }
-
-    #[test]
-    fn permission_expiry_create_uses_value() {
+    fn permission_ttl_and_expiry_hooks() {
         let now = Instant::now();
-        let key = "k".to_string();
+        let key = 0u64;
+        let full = Some(Duration::from_secs(CACHE_TTL_SECS));
+        let short = Some(Duration::from_secs(NEGATIVE_CACHE_TTL_SECS));
         assert_eq!(
             PermissionExpiry.expire_after_create(&key, &cached(true), now),
-            Some(Duration::from_secs(CACHE_TTL_SECS))
+            full
         );
         assert_eq!(
             PermissionExpiry.expire_after_create(&key, &cached(false), now),
-            Some(Duration::from_secs(NEGATIVE_CACHE_TTL_SECS))
-        );
-    }
-
-    #[test]
-    fn permission_expiry_update_uses_new_value() {
-        let now = Instant::now();
-        let key = "k".to_string();
-        // A denial overwritten by a grant should adopt the full TTL, and vice versa.
-        assert_eq!(
-            PermissionExpiry.expire_after_update(
-                &key,
-                &cached(true),
-                now,
-                Some(Duration::from_secs(NEGATIVE_CACHE_TTL_SECS))
-            ),
-            Some(Duration::from_secs(CACHE_TTL_SECS))
+            short
         );
         assert_eq!(
-            PermissionExpiry.expire_after_update(
-                &key,
-                &cached(false),
-                now,
-                Some(Duration::from_secs(CACHE_TTL_SECS))
-            ),
-            Some(Duration::from_secs(NEGATIVE_CACHE_TTL_SECS))
+            PermissionExpiry.expire_after_update(&key, &cached(true), now, short),
+            full
         );
-    }
-
-    #[test]
-    fn pair_permission_expiry_short_unless_both_true() {
-        let now = Instant::now();
-        let key = "k".to_string();
-        let full = Some(Duration::from_secs(CACHE_TTL_SECS));
-        let short = Some(Duration::from_secs(NEGATIVE_CACHE_TTL_SECS));
+        assert_eq!(
+            PermissionExpiry.expire_after_update(&key, &cached(false), now, full),
+            short
+        );
         assert_eq!(
             PermissionExpiry.expire_after_create(&key, &cached((true, true)), now),
             full
@@ -1319,61 +2579,10 @@ mod tests {
             PermissionExpiry.expire_after_create(&key, &cached((true, false)), now),
             short
         );
-        assert_eq!(
-            PermissionExpiry.expire_after_create(&key, &cached((false, true)), now),
-            short
-        );
-        assert_eq!(
-            PermissionExpiry.expire_after_create(&key, &cached((false, false)), now),
-            short
-        );
-        assert_eq!(
-            PermissionExpiry.expire_after_update(&key, &cached((true, true)), now, short),
-            full
-        );
     }
-
-    #[tokio::test]
-    async fn denied_entry_expires_after_negative_ttl() {
-        // Build a cache with a sub-second negative TTL surrogate to verify the
-        // expire_after wiring end-to-end without waiting 30 real seconds.
-        struct FastExpiry;
-        impl Expiry<String, bool> for FastExpiry {
-            fn expire_after_create(
-                &self,
-                _key: &String,
-                value: &bool,
-                _created_at: Instant,
-            ) -> Option<Duration> {
-                Some(if *value {
-                    Duration::from_secs(3600)
-                } else {
-                    Duration::from_millis(50)
-                })
-            }
-        }
-        let cache: Cache<String, bool> = Cache::builder().expire_after(FastExpiry).build();
-        cache.insert("denied".to_string(), false).await;
-        cache.insert("granted".to_string(), true).await;
-        assert_eq!(cache.get(&"denied".to_string()).await, Some(false));
-
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(
-            cache.get(&"denied".to_string()).await,
-            None,
-            "denied entry should expire after the negative TTL"
-        );
-        assert_eq!(
-            cache.get(&"granted".to_string()).await,
-            Some(true),
-            "granted entry should still be cached"
-        );
-    }
-
-    // ── Grant deadlines (usage-key expiration) ───────────────────────
 
     #[test]
-    fn deadline_mirrors_contract_expiration() {
+    fn deadline_mirrors_contract_expiration_and_caps_ttl() {
         assert_eq!(
             GrantDeadline::from_expiration(U256::ZERO),
             GrantDeadline::Never
@@ -1382,17 +2591,12 @@ mod tests {
             GrantDeadline::from_expiration(U256::MAX),
             GrantDeadline::At(Duration::from_secs(u64::MAX))
         );
-        // `_isExpired`: a key is expired once `block.timestamp >= expiration`.
         let deadline = GrantDeadline::from_expiration(U256::from(1_000u64));
         assert!(deadline.allows(Duration::from_millis(999_999)));
         assert!(!deadline.allows(Duration::from_secs(1_000)));
         assert!(!deadline.allows(Duration::from_secs(1_001)));
         assert!(GrantDeadline::Never.allows(Duration::MAX));
-        assert!(!GrantDeadline::UNRESOLVED.allows(Duration::ZERO));
-    }
 
-    #[test]
-    fn grant_ttl_is_capped_at_deadline() {
         let secs = Duration::from_secs;
         let now = secs(1_000_000);
         let full = secs(CACHE_TTL_SECS);
@@ -1400,65 +2604,15 @@ mod tests {
         assert_eq!(cached(true).ttl(now), full);
         assert_eq!(expiring(true, now + secs(10)).ttl(now), secs(10));
         assert_eq!(expiring(true, now + secs(10_000)).ttl(now), full);
-        // At or past the deadline, or unresolved: not cached at all.
         assert_eq!(expiring(true, now).ttl(now), Duration::ZERO);
         assert_eq!(expiring(true, now - secs(1)).ttl(now), Duration::ZERO);
-        assert_eq!(
-            CachedPermission::new(true, GrantDeadline::UNRESOLVED).ttl(now),
-            Duration::ZERO
-        );
-        // Pairs: complete grants get the full TTL and partial grants the
-        // short one; both stop at the deadline.
         assert_eq!(expiring((true, true), now + secs(10)).ttl(now), secs(10));
         assert_eq!(expiring((true, false), now + secs(10)).ttl(now), secs(10));
         assert_eq!(expiring((true, false), now + secs(10_000)).ttl(now), short);
-        assert_eq!(cached(false).ttl(now), short);
-    }
-
-    #[test]
-    fn expiry_hooks_never_extend_past_deadline() {
-        let at = Instant::now();
-        let key = "k".to_string();
-        let remaining = Some(Duration::from_secs(7));
-        let soon = unix_now() + Duration::from_secs(60);
-        for ttl in [
-            PermissionExpiry.expire_after_create(&key, &expiring(true, soon), at),
-            PermissionExpiry.expire_after_update(&key, &expiring(true, soon), at, remaining),
-            PermissionExpiry.expire_after_read(&key, &expiring(true, soon), at, remaining, at),
-            PermissionExpiry.expire_after_read(
-                &key,
-                &expiring((true, true), soon),
-                at,
-                remaining,
-                at,
-            ),
-        ] {
-            let ttl = ttl.unwrap();
-            assert!(
-                ttl <= Duration::from_secs(60) && ttl > Duration::from_secs(50),
-                "{ttl:?}"
-            );
-        }
-        let past = unix_now() - Duration::from_secs(1);
-        let zero = Some(Duration::ZERO);
-        assert_eq!(
-            PermissionExpiry.expire_after_create(&key, &expiring(true, past), at),
-            zero
-        );
-        assert_eq!(
-            PermissionExpiry.expire_after_update(&key, &expiring(true, past), at, remaining),
-            zero
-        );
-        assert_eq!(
-            PermissionExpiry.expire_after_read(&key, &expiring(true, past), at, remaining, at),
-            zero
-        );
     }
 
     #[tokio::test]
     async fn sustained_reads_cannot_keep_grant_past_deadline() {
-        // A grant read continuously across its key's expiration: reads keep
-        // renewing a never-expiring grant but stop at an expiring one's deadline.
         let cache = test_cache();
         let deadline = unix_now() + Duration::from_millis(300);
         let cid = U256::from(2u64);
@@ -1466,12 +2620,9 @@ mod tests {
         let never_key = cache.execute_action_key(U256::from(3u64), cid);
         cache
             .execute_action
-            .insert(expiring_key.clone(), expiring(true, deadline))
+            .insert(expiring_key, expiring(true, deadline))
             .await;
-        cache
-            .execute_action
-            .insert(never_key.clone(), cached(true))
-            .await;
+        cache.execute_action.insert(never_key, cached(true)).await;
         let (mut hits_before, mut reads_after) = (0, 0);
         while unix_now() < deadline + Duration::from_millis(200) {
             let started = unix_now();
@@ -1493,365 +2644,514 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(
-            hits_before > 0 && reads_after > 0,
-            "{hits_before} hits before, {reads_after} reads after the deadline"
+        assert!(hits_before > 0 && reads_after > 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_waiters_coalesce_and_share_validated_fill() {
+        let cache = Arc::new(test_cache());
+        let master = U256::from(701u64);
+        let usage = U256::from(702u64);
+        let cid = U256::from(703u64);
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let start_barrier = Arc::new(tokio::sync::Barrier::new(8));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cache = cache.clone();
+            let fetches = fetches.clone();
+            let barrier = start_barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                cache
+                    .execute_action(usage, cid, || {
+                        let fetches = fetches.clone();
+                        async move {
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            Ok(meta_read(true, master, 0, 42))
+                        }
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+
+        for h in handles {
+            assert!(h.await.unwrap());
+        }
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "concurrent misses on the same key must coalesce into a single RPC"
         );
     }
 
     #[tokio::test]
-    async fn get_or_fetch_refetches_grant_found_past_deadline() {
-        // No per-entry expiry, standing in for a wall-clock step since the TTL
-        // was computed: the stale grant is still stored when it is hit.
-        let cache: Cache<String, CachedPermission<bool>> = Cache::builder().build();
-        let key = "stale".to_string();
-        cache
-            .insert(
-                key.clone(),
-                expiring(true, unix_now() - Duration::from_secs(1)),
-            )
-            .await;
-        let fetches = &AtomicUsize::new(0);
-        let result = get_or_fetch(&cache, key.clone(), || async move {
-            fetches.fetch_add(1, Ordering::SeqCst);
-            Ok(cached(false))
-        })
-        .await
-        .unwrap();
-        assert!(!result, "a grant past its deadline must be fetched again");
-        assert_eq!(fetches.load(Ordering::SeqCst), 1);
-        assert_eq!(cache.get(&key).await, None, "the stale grant is dropped");
+    async fn raced_invalidation_exhaustion_fails_closed_without_caching() {
+        let cache = &test_cache();
+        let master = U256::from(801u64);
+        let usage = U256::from(802u64);
+        let cid = U256::from(803u64);
+
+        let attempts = AtomicUsize::new(0);
+        let err = cache
+            .execute_action(usage, cid, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    // Bump on every attempt to simulate continuous concurrent mutations.
+                    cache.bump_account(master, Some(100));
+                    Ok(meta_read(true, master, 0, 100))
+                }
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("updated concurrently"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), STALE_READ_MAX_ATTEMPTS);
+
+        // Nothing stale was cached; once mutations stop, the next read succeeds.
+        let allowed = cache
+            .execute_action(usage, cid, || async move {
+                Ok(meta_read(false, master, 0, 100))
+            })
+            .await
+            .unwrap();
+        assert!(!allowed);
     }
 
     #[tokio::test]
-    async fn get_or_fetch_serves_live_and_freshly_fetched_grants() {
+    async fn zero_master_hash_is_rejected_on_read_and_hit() {
         let cache = test_cache();
-        let live = cache.execute_action_key(U256::from(1u64), U256::from(2u64));
+        let usage = U256::from(901u64);
+        let cid = U256::from(902u64);
+
+        // A bogus RPC returning master_hash == 0 fails closed immediately without retrying.
+        let attempts = AtomicUsize::new(0);
+        let err = cache
+            .execute_action(usage, cid, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(meta_read(true, U256::ZERO, 0, 50)) }
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("zero master account hash"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // Even if a synthetic zero-master entry were manually inserted, hit-time
+        // verification refuses to serve it and refetches.
+        let key = cache.execute_action_key(usage, cid);
         cache
             .execute_action
             .insert(
-                live.clone(),
-                expiring(true, unix_now() + Duration::from_secs(60)),
+                key,
+                CachedPermission::with_meta(true, GrantDeadline::Never, CachedMeta::default()),
             )
             .await;
-        let served = get_or_fetch(&cache.execute_action, live, || async {
-            Err::<CachedPermission<bool>, _>(anyhow::anyhow!("a live grant is not re-fetched"))
-        })
-        .await
-        .unwrap();
-        assert!(served);
-
-        // The chain is authoritative and its block timestamps can trail the
-        // wall clock: a grant fetched by this lookup is served once even if
-        // its deadline has passed, but it is not cached.
-        let fresh = cache.execute_action_key(U256::from(3u64), U256::from(2u64));
-        let fetches = &AtomicUsize::new(0);
-        let served = get_or_fetch(&cache.execute_action, fresh.clone(), || async move {
-            fetches.fetch_add(1, Ordering::SeqCst);
-            Ok(CachedPermission::new(true, GrantDeadline::UNRESOLVED))
-        })
-        .await
-        .unwrap();
-        assert!(served);
-        assert_eq!(fetches.load(Ordering::SeqCst), 1);
-        assert_eq!(cache.execute_action.get(&fresh).await, None);
-    }
-
-    /// `ViewsFacet.listApiKeys` paging over `(apiKeyHash, expiration)`,
-    /// including its reset to the first page when `pageSize` exceeds the
-    /// list length.
-    fn list_page(keys: &[(U256, U256)], page_number: u64, page_size: u64) -> Vec<(U256, U256)> {
-        let total = keys.len() as u64;
-        let (page_number, page_size) = if page_size > total {
-            (0, total)
-        } else {
-            (page_number, page_size)
-        };
-        let start = page_number * page_size;
-        if start >= total {
-            return Vec::new();
-        }
-        let end = (start + page_size).min(total);
-        keys[start as usize..end as usize].to_vec()
-    }
-
-    fn usage_keys(count: u64) -> Vec<(U256, U256)> {
-        (1..=count)
-            .map(|i| (U256::from(i), U256::from(10_000 + i)))
-            .collect()
-    }
-
-    /// Resolve `target`'s deadline from `keys`; also returns the pages read.
-    async fn resolve(keys: &[(U256, U256)], target: U256) -> (GrantDeadline, Vec<u64>) {
-        let requested = Mutex::new(Vec::new());
-        let deadline = find_grant_deadline(target, |page_number| {
-            requested.lock().unwrap().push(page_number);
-            let page = list_page(keys, page_number, DEADLINE_PAGE_SIZE);
-            async move { Ok::<_, anyhow::Error>(page) }
-        })
-        .await
-        .unwrap();
-        (deadline, requested.into_inner().unwrap())
-    }
-
-    #[tokio::test]
-    async fn deadline_lookup_scans_pages_until_key_found() {
-        let keys = usage_keys(250);
-        let (deadline, pages) = resolve(&keys, U256::from(231u64)).await;
-        assert_eq!(deadline, GrantDeadline::At(Duration::from_secs(10_231)));
-        assert_eq!(pages, [0, 1, 2]);
-        let (deadline, pages) = resolve(&keys, U256::from(3u64)).await;
-        assert_eq!(deadline, GrantDeadline::At(Duration::from_secs(10_003)));
-        assert_eq!(pages, [0]);
-    }
-
-    #[tokio::test]
-    async fn deadline_lookup_maps_zero_expiration_to_never() {
-        let mut keys = usage_keys(3);
-        keys[1].1 = U256::ZERO;
-        assert_eq!(resolve(&keys, keys[1].0).await.0, GrantDeadline::Never);
-    }
-
-    #[tokio::test]
-    async fn unlisted_key_deadline_is_unresolved() {
-        // An account (master) key is not in its own usage-key list.
-        let (deadline, pages) = resolve(&usage_keys(30), U256::from(999u64)).await;
-        assert_eq!(deadline, GrantDeadline::UNRESOLVED);
-        assert_eq!(pages, [0], "a short page ends the scan");
-        let (deadline, pages) = resolve(&usage_keys(200), U256::from(999u64)).await;
-        assert_eq!(deadline, GrantDeadline::UNRESOLVED);
-        assert_eq!(
-            pages,
-            [0, 1, 2],
-            "a full last page is followed by an empty one"
-        );
-    }
-
-    #[tokio::test]
-    async fn deadline_lookup_is_bounded() {
-        let keys = usage_keys(DEADLINE_PAGE_SIZE * DEADLINE_MAX_PAGES + 1);
-        let (deadline, pages) = resolve(&keys, keys.last().unwrap().0).await;
-        assert_eq!(deadline, GrantDeadline::UNRESOLVED);
-        assert_eq!(pages, (0..DEADLINE_MAX_PAGES).collect::<Vec<_>>());
-    }
-
-    #[tokio::test]
-    async fn deadline_lookup_propagates_errors() {
-        let result = find_grant_deadline(U256::from(1u64), |_| async {
-            Err::<Vec<(U256, U256)>, _>(anyhow::anyhow!("rpc unavailable"))
-        })
-        .await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn denials_ignore_deadline_and_unresolvable_grants_fail_closed() {
-        let cache = test_cache();
-        let hash = U256::from(165u64);
-        let deadline_key = cache.grant_deadline_key(hash);
-        let check = |result| async move { anyhow::Ok(result) };
-        // No chain client in unit tests, so the expiration lookup fails.
-        // Denials are not capped by it.
-        assert_eq!(
-            cache.with_deadline(hash, check(false)).await.unwrap(),
-            cached(false)
-        );
-        assert_eq!(
-            cache
-                .with_deadline(hash, async { anyhow::Ok((false, false)) })
-                .await
-                .unwrap(),
-            cached((false, false))
-        );
-
-        // Grants are not cacheable, and the failure is cached briefly rather
-        // than retried on every request.
-        let unresolved = GrantDeadline::UNRESOLVED;
-        assert_eq!(
-            cache.with_deadline(hash, check(true)).await.unwrap(),
-            CachedPermission::new(true, unresolved)
-        );
-        assert_eq!(
-            cache
-                .with_deadline(hash, async { anyhow::Ok((true, false)) })
-                .await
-                .unwrap(),
-            CachedPermission::new((true, false), unresolved)
-        );
-        assert_eq!(
-            cache.grant_deadlines.get(&deadline_key).await,
-            Some(DeadlineLookup::Failed)
-        );
-
-        // A failed check is returned as is, and the lookup still completes
-        // rather than being dropped mid-initialization.
-        let other = U256::from(166u64);
-        let failed = cache
-            .with_deadline(other, async { Err::<bool, _>(anyhow::anyhow!("rpc down")) })
-            .await;
-        assert_eq!(failed.unwrap_err().to_string(), "rpc down");
-        assert_eq!(
-            cache
-                .grant_deadlines
-                .get(&cache.grant_deadline_key(other))
-                .await,
-            Some(DeadlineLookup::Failed)
-        );
-    }
-
-    #[tokio::test]
-    async fn deadline_is_resolved_concurrently_with_the_check() {
-        // The check only completes once the expiration lookup (which fails
-        // at once without a chain client) has been cached, so a lookup that
-        // waited for the check would leave it to give up.
-        let cache = test_cache();
-        let hash = U256::from(7u64);
-        let deadline_key = cache.grant_deadline_key(hash);
-        let check = async {
-            for _ in 0..1_000 {
-                if cache.grant_deadlines.get(&deadline_key).await.is_some() {
-                    return anyhow::Ok(true);
-                }
-                tokio::task::yield_now().await;
-            }
-            anyhow::bail!("the expiration lookup waited for the permission check")
-        };
-        assert_eq!(
-            cache.with_deadline(hash, check).await.unwrap(),
-            CachedPermission::new(true, GrantDeadline::UNRESOLVED)
-        );
-    }
-
-    #[test]
-    fn failed_deadline_lookups_are_kept_only_briefly() {
-        let at = Instant::now();
-        let key = "k".to_string();
-        let full = Some(Duration::from_secs(CACHE_TTL_SECS));
-        let short = Some(Duration::from_secs(NEGATIVE_CACHE_TTL_SECS));
-        let failed = DeadlineLookup::Failed;
-        // Not being listed is a result, not a failure.
-        for resolved in [
-            GrantDeadline::Never,
-            GrantDeadline::At(Duration::from_secs(1)),
-            GrantDeadline::UNRESOLVED,
-        ]
-        .map(DeadlineLookup::Resolved)
-        {
-            assert_eq!(
-                DeadlineExpiry.expire_after_create(&key, &resolved, at),
-                full
-            );
-            assert_eq!(
-                DeadlineExpiry.expire_after_update(&key, &resolved, at, short),
-                full,
-                "a successful lookup replacing a failure gets the full TTL"
-            );
-            assert_eq!(
-                DeadlineExpiry.expire_after_read(&key, &resolved, at, short, at),
-                short,
-                "reads do not extend a deadline"
-            );
-        }
-        assert_eq!(DeadlineExpiry.expire_after_create(&key, &failed, at), short);
-        assert_eq!(
-            DeadlineExpiry.expire_after_update(&key, &failed, at, full),
-            short
-        );
-        assert_eq!(failed.deadline(), GrantDeadline::UNRESOLVED);
-    }
-
-    // ── Deadline seeding by account invalidation ────────────────────
-
-    async fn seeded(cache: &BlockchainCache, hash: U256) -> Option<DeadlineLookup> {
-        cache
-            .grant_deadlines
-            .get(&cache.grant_deadline_key(hash))
+        let master = U256::from(900u64);
+        let allowed = cache
+            .execute_action(
+                usage,
+                cid,
+                || async move { Ok(meta_read(false, master, 0, 51)) },
+            )
             .await
+            .unwrap();
+        assert!(!allowed);
     }
 
     #[tokio::test]
-    async fn account_invalidation_seeds_listed_deadlines_at_new_generations() {
+    async fn reset_global_epoch_clears_high_watermarks_and_invalidates_warm_entries() {
         let cache = test_cache();
-        let (expiring, never, caller, changed) = (
-            U256::from(1u64),
-            U256::from(2u64),
-            U256::from(3u64),
-            U256::from(4u64),
+        let master = U256::from(1_001u64);
+        let usage = U256::from(1_002u64);
+        let cid = U256::from(1_003u64);
+
+        // Warm at block 5000, then push both per-hash and global watermarks high.
+        assert!(
+            cache
+                .execute_action(usage, cid, || async move {
+                    Ok(meta_read(true, master, 0, 5_000))
+                })
+                .await
+                .unwrap()
         );
-        cache.bump_generation(&expiring.to_string());
-        // An API hook bumps its caller before reading the account's keys.
-        cache.bump_generation(&caller.to_string());
-        let stale = cache.grant_deadline_key(expiring);
+        cache.bump_account(master, Some(99_999));
+        cache.bump_global_epoch_internal(Some(100_000));
+
+        // Confirmed deep reorg / chain reset to block 200 clears stale high
+        // watermarks while bumping global_epoch (making prior entries unreachable)
+        // and preserving any local writes committed after `preserve_after_seq`.
+        let seq_before = cache.current_bump_seq();
+        let preserved_master = U256::from(1_099u64);
+        cache.bump_account(preserved_master, Some(250));
+
+        cache.reset_global_epoch_preserving_internal(200, seq_before);
+        assert_eq!(cache.min_block(master), 0);
+        assert_eq!(
+            cache.min_block(preserved_master),
+            250,
+            "local writes committed during backward-reset confirmation must retain their watermark"
+        );
+
+        // Block 199 is still behind the new global watermark (200) and rejected;
+        // block 200 succeeds instead of wedging forever against 100_000.
+        let responses = Mutex::new(vec![
+            meta_read(true, master, 0, 199),
+            meta_read(false, master, 0, 200),
+        ]);
+        assert!(
+            !cache
+                .execute_action(usage, cid, || {
+                    let next = responses.lock().unwrap().remove(0);
+                    async move { Ok(next) }
+                })
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn bump_account_does_not_populate_key_to_master_and_clears_squatted_mapping() {
+        let cache = test_cache();
+        let master = U256::from(1_101u64);
+        let squatted_usage = U256::from(1_102u64);
+        let spam_account = U256::from(1_103u64);
+
+        // Permissionless AccountCreated spam must not pollute `key_to_master`.
+        cache.bump_account(spam_account, Some(10));
+        assert_eq!(cache.known_master(spam_account), None);
+
+        // A squatted usage key previously mapped to `master` has its stale
+        // mapping cleared when it becomes its own master.
+        cache.record_master(squatted_usage, master);
+        assert_eq!(cache.known_master(squatted_usage), Some(master));
+        cache.bump_account(squatted_usage, Some(11));
+        assert_eq!(cache.known_master(squatted_usage), None);
+
+        // A known master's self-mapping is preserved on normal account bumps.
+        cache.record_master(master, master);
+        cache.bump_account(master, Some(12));
+        assert_eq!(cache.known_master(master), Some(master));
+    }
+
+    #[test]
+    fn event_invalidation_skips_strictly_older_blocks_but_applies_equal_blocks() {
+        let cache = test_cache();
+        let master = U256::from(1_201u64);
+        let usage = U256::from(1_202u64);
+
+        // Local mutation recorded at block 500.
+        cache.bump_account(master, Some(500));
+        cache.bump_key(usage, Some(500));
+        let m_gen = cache.generation(master);
+        let u_gen = cache.generation(usage);
+
+        // Strictly older event (block 499 < 500) is skipped.
+        assert!(!cache.bump_account_from_event(master, Some(499)));
+        assert!(!cache.bump_key_from_event(usage, Some(499)));
+        assert_eq!(cache.generation(master), m_gen);
+        assert_eq!(cache.generation(usage), u_gen);
+
+        // Same-block event (block 500 == 500) STILL bumps so same-block external
+        // revocations (e.g. Base Flashblocks) are never missed.
+        assert!(cache.bump_account_from_event(master, Some(500)));
+        assert!(cache.bump_key_from_event(usage, Some(500)));
+        assert_eq!(cache.generation(master), m_gen + 1);
+        assert_eq!(cache.generation(usage), u_gen + 1);
+    }
+
+    #[tokio::test]
+    async fn coalesced_waiter_rejects_grant_after_usage_key_revocation() {
+        // A coalesced waiter resuming after a usage-key-only revocation
+        // (`key_gen` bumped, `master_gen` & `global_epoch` unchanged) must NOT
+        // return the revoked grant.
+        let cache = Arc::new(test_cache());
+        let master = U256::from(1_301u64);
+        let usage = U256::from(1_302u64);
+        let cid = U256::from(1_303u64);
+
+        // Pre-populate key_to_master and a stale entry at key_gen=0 as if an
+        // initializer just finished filling before UsageApiKeyRemoved landed.
+        cache.record_master(usage, master);
+        cache.record_master(master, master);
+        let stale_key = cache.execute_action_key(usage, cid);
         cache
-            .grant_deadlines
+            .execute_action
             .insert(
-                stale.clone(),
-                DeadlineLookup::Resolved(GrantDeadline::Never),
+                stale_key,
+                CachedPermission::with_meta(
+                    true,
+                    GrantDeadline::Never,
+                    CachedMeta {
+                        key_gen: 0,
+                        master_hash: master,
+                        master_gen: 0,
+                        global_epoch: 0,
+                    },
+                ),
             )
             .await;
 
-        let before = cache.bump_count();
-        let listed = [
-            (expiring, U256::from(5_000u64)),
-            (never, U256::ZERO),
-            (caller, U256::from(6_000u64)),
-            (changed, U256::from(7_000u64)),
-        ];
-        cache
-            .bump_and_seed_deadlines(&listed, Some(caller), &HashSet::from([changed]), before)
-            .await;
-
-        assert_eq!(cache.grant_deadline_key(expiring), "1:g2:dl");
-        assert_eq!(cache.grant_deadline_key(never), "2:g1:dl");
-        assert_eq!(cache.grant_deadline_key(caller), "3:g1:dl", "bumped once");
-        assert_eq!(cache.grant_deadline_key(changed), "4:g1:dl");
-        let at = |secs| DeadlineLookup::Resolved(GrantDeadline::At(Duration::from_secs(secs)));
-        assert_eq!(seeded(&cache, expiring).await, Some(at(5_000)));
-        assert_eq!(
-            seeded(&cache, never).await,
-            Some(DeadlineLookup::Resolved(GrantDeadline::Never))
-        );
-        assert_eq!(seeded(&cache, caller).await, Some(at(6_000)));
-        assert_eq!(seeded(&cache, changed).await, None, "bumped, not seeded");
-        assert_eq!(
-            cache.grant_deadlines.get(&stale).await,
-            Some(DeadlineLookup::Resolved(GrantDeadline::Never)),
-            "the previous generation's entry is left to expire, unreachable"
+        // Usage-key-only revocation bumps key_gen to 1 while master_gen stays 0.
+        cache.bump_key(usage, Some(100));
+        let post_snap = cache.snapshot(usage);
+        assert_eq!(post_snap.key_gen, 1);
+        assert_eq!(post_snap.master_gen, 0);
+        let stale_meta = CachedMeta {
+            key_gen: 0,
+            master_hash: master,
+            master_gen: 0,
+            global_epoch: 0,
+        };
+        assert!(
+            !cache.is_meta_fresh(usage, &post_snap, &stale_meta),
+            "key_gen mismatch must reject stale coalesced entry even when master_gen and global_epoch match"
         );
     }
 
     #[tokio::test]
-    async fn bump_during_the_read_invalidates_without_seeding() {
+    async fn ownership_mismatch_is_rejected_and_bumps_key_generation() {
+        // If key U is rebound from master A to master B with matching master
+        // generations (both 0), cached entries under A are rejected and
+        // recording U -> B bumps U's key_gen.
         let cache = test_cache();
-        let (usage, other) = (U256::from(1u64), U256::from(2u64));
-        let before = cache.bump_count();
-        // Any bump between the read and the seeding, e.g. an API hook after
-        // its usage-key update was mined, may stand for a change the read
-        // missed.
-        cache.bump_generation(&other.to_string());
-        cache
-            .bump_and_seed_deadlines(&[(usage, U256::ZERO)], None, &HashSet::new(), before)
-            .await;
-        assert_eq!(cache.generation(&usage.to_string()), 1, "still invalidated");
-        assert_eq!(seeded(&cache, usage).await, None);
-        // The bump count includes the invalidation's own bumps.
-        assert_eq!(cache.bump_count(), before + 2);
+        let master_a = U256::from(1_401u64);
+        let master_b = U256::from(1_402u64);
+        let usage = U256::from(1_403u64);
+        let cid_1 = U256::from(1_404u64);
+        let cid_2 = U256::from(1_405u64);
+
+        // Warm cid_1 under master A.
+        assert!(
+            cache
+                .execute_action(usage, cid_1, || async move {
+                    Ok(meta_read(true, master_a, 0, 10))
+                })
+                .await
+                .unwrap()
+        );
+        let key_gen_before = cache.generation(usage);
+
+        // Now a validated read for cid_2 discovers U belongs to master B (gen 0 == gen(A)).
+        assert!(
+            !cache
+                .execute_action(usage, cid_2, || async move {
+                    Ok(meta_read(false, master_b, 0, 11))
+                })
+                .await
+                .unwrap()
+        );
+        assert_eq!(cache.known_master(usage), Some(master_b));
+        assert_eq!(
+            cache.generation(usage),
+            key_gen_before + 1,
+            "ownership change must bump usage key generation"
+        );
+
+        // Explicit master mismatch check rejects A's entry even if looked up with same key_gen.
+        let snap_b = cache.snapshot(usage);
+        let meta_a = CachedMeta {
+            key_gen: snap_b.key_gen,
+            master_hash: master_a,
+            master_gen: 0,
+            global_epoch: snap_b.global_epoch,
+        };
+        assert!(!cache.is_meta_fresh(usage, &snap_b, &meta_a));
+
+        // cid_1 must miss and refetch under master B instead of serving A's cached true.
+        assert!(
+            !cache
+                .execute_action(usage, cid_1, || async move {
+                    Ok(meta_read(false, master_b, 0, 11))
+                })
+                .await
+                .unwrap()
+        );
     }
 
-    // ── invalidate_for_key / invalidate_for_keys (module-level) ─────
+    #[tokio::test]
+    async fn unrelated_account_writes_do_not_exhaust_cold_reads() {
+        // Bumping unrelated accounts while a brand-new key's first cold RPC is
+        // in flight must not cause RacedInvalidation.
+        let cache = &test_cache();
+        let master = U256::from(1_501u64);
+        let usage = U256::from(1_502u64);
+        let cid = U256::from(1_503u64);
+
+        let attempts = AtomicUsize::new(0);
+        let allowed = cache
+            .execute_action(usage, cid, || {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    // Unrelated accounts mutate during our cold read.
+                    for i in 0..10u64 {
+                        cache.bump_account(U256::from(9_000 + n as u64 * 100 + i), Some(50));
+                    }
+                    Ok(meta_read(true, master, 0, 50))
+                }
+            })
+            .await
+            .unwrap();
+        assert!(allowed);
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "unrelated account mutations must not force retries on our cold read"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_receipt_block_keeps_account_temporarily_uncacheable() {
+        // If a local mutation has no block height, refills are served directly
+        // without caching until a confirmed block watermark arrives.
+        let cache = test_cache();
+        let master = U256::from(1_601u64);
+        let usage = U256::from(1_602u64);
+        let cid = U256::from(1_603u64);
+
+        cache.record_master(usage, master);
+        cache.record_master(master, master);
+        cache.bump_account_and_caller(
+            master,
+            usage,
+            None,
+            Some(Instant::now() + Duration::from_secs(30)),
+            false,
+        );
+
+        let calls = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let allowed = cache
+                .execute_action(usage, cid, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok(meta_read(true, master, 0, 50)) }
+                })
+                .await
+                .unwrap();
+            assert!(allowed);
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "uncacheable fallback window must not pin a potentially stale read in moka"
+        );
+
+        // Once a real block watermark arrives, normal caching resumes.
+        cache.bump_account(master, Some(51));
+        assert!(
+            !cache
+                .execute_action(
+                    usage,
+                    cid,
+                    || async move { Ok(meta_read(false, master, 0, 51)) }
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !cache
+                .execute_action(usage, cid, || async move {
+                    anyhow::bail!("confirmed watermark must re-enable caching")
+                })
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_metadata_fetch_times_out_cleanly() {
+        // A stalled metadata RPC cannot hold the coalesced initializer and
+        // waiters forever.
+        let cache = BlockchainCache::with_timeouts(
+            [Duration::ZERO; STALE_READ_MAX_ATTEMPTS - 1],
+            Duration::from_millis(30),
+            Duration::from_millis(100),
+        );
+        let usage = U256::from(1_701u64);
+        let cid = U256::from(1_702u64);
+
+        let err = cache
+            .execute_action(usage, cid, || async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(meta_read(true, U256::from(1u64), 0, 1))
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+    }
 
     #[test]
-    fn invalidate_for_key_without_init_is_noop() {
-        // Global INSTANCE not initialized in test — should not panic
-        // (We can't test the initialized path without polluting the global,
-        // but we verify the None path is safe.)
-        // Note: if init() was called by another test in the same process,
-        // this would actually bump. That's fine — we just verify no panic.
+    fn apply_resolved_master_skips_stale_mapping_after_concurrent_key_bump() {
+        // If `caller_hash` was bumped while an out-of-band `resolveToMaster`
+        // was in flight, we still bump the master hash but refuse to record the
+        // potentially obsolete mapping.
+        let cache = test_cache();
+        let caller = U256::from(1_801u64);
+        let stale_master = U256::from(1_802u64);
+
+        let pre = cache.snapshot(caller);
+        // Concurrent UsageApiKeyRemoved bumps caller_hash while resolveToMaster is in flight.
+        cache.bump_key(caller, Some(200));
+
+        cache.apply_resolved_master(
+            caller,
+            stale_master,
+            pre.key_gen,
+            pre.global_epoch,
+            Some(199),
+            None,
+        );
+        assert_eq!(
+            cache.known_master(caller),
+            None,
+            "stale resolveToMaster must not restore a mapping after concurrent key bump"
+        );
+        assert_eq!(
+            cache.generation(stale_master),
+            1,
+            "master hash is still defensively bumped"
+        );
+    }
+
+    #[test]
+    fn key_to_master_rotates_generations_without_dropping_recent_entries() {
+        // Generational rotation preserves the most recent generation instead of
+        // clearing all entries at once.
+        let mut state = InvalidationState::default();
+        let old_key = U256::from(1u64);
+        let old_master = U256::from(10u64);
+        state.key_to_master_prev.insert(old_key, old_master);
+
+        let recent_key = U256::from(2u64);
+        let recent_master = U256::from(20u64);
+        state.key_to_master.insert(recent_key, recent_master);
+
+        assert_eq!(state.lookup_master(old_key), Some(old_master));
+        assert_eq!(state.lookup_master(recent_key), Some(recent_master));
+
+        // Remove drops from both generations.
+        state.remove_master_mapping(old_key);
+        assert_eq!(state.lookup_master(old_key), None);
+    }
+
+    #[test]
+    fn module_invalidation_helpers_without_init_do_not_panic() {
         invalidate_for_key("some_api_key");
-    }
-
-    #[test]
-    fn invalidate_for_keys_without_init_is_noop() {
-        invalidate_for_keys("master", "usage");
+        invalidate_for_usage_key_at_block("usage", Some(1));
+        invalidate_for_account_hash(U256::from(1u64));
+        assert!(!invalidate_for_account_hash_from_event(
+            U256::from(1u64),
+            Some(1)
+        ));
+        assert!(!invalidate_for_hash_from_event(U256::from(1u64), Some(1)));
+        assert_eq!(current_bump_seq(), 0);
+        bump_global_epoch(Some(1));
+        reset_global_epoch(1);
     }
 }

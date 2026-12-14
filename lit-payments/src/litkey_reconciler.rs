@@ -1,4 +1,7 @@
-//! LITKEY partial-credit reconciler (CPL-375).
+//! Reconciliation for verified LITKEY payments.
+//!
+//! Each tick processes due pricing and customer retries, including the
+//! pre-upgrade backlog queued by the retry migration.
 //!
 //! `chain::handle_confirmed_litkey_payment` inserts the `litkey_payments`
 //! row BEFORE it writes the Stripe `balance_transaction`, then fills in
@@ -52,7 +55,7 @@ const MIN_PARTIAL_AGE_SECS: i64 = 60;
 /// that triggered the restart.
 pub fn spawn(config: Config, stripe: StripeClient, pool: PgPool) {
     let interval_secs = config.reconciler_interval_secs.max(10) as u64;
-    tracing::info!("litkey partial-credit reconciler: interval = {interval_secs}s");
+    tracing::info!("litkey payment reconciler: interval = {interval_secs}s");
     tokio::spawn(async move {
         let mut ticker = tokio_time::interval(Duration::from_secs(interval_secs));
         loop {
@@ -64,13 +67,9 @@ pub fn spawn(config: Config, stripe: StripeClient, pool: PgPool) {
     });
 }
 
-/// One sweep over the partial credited rows. Public for tests; the
-/// production scheduler in [`spawn`] is the only other caller.
+/// Repair partial Stripe writes and process one batch of unsettled payments.
 pub async fn run_once(stripe: &StripeClient, pool: &PgPool) -> anyhow::Result<()> {
     let partials = chain::list_partial_litkey_credits(pool).await?;
-    if partials.is_empty() {
-        return Ok(());
-    }
     let now = OffsetDateTime::now_utc();
     for partial in partials {
         if let Err(e) = repair_partial(stripe, pool, &partial, now).await {
@@ -79,6 +78,40 @@ pub async fn run_once(stripe: &StripeClient, pool: &PgPool) -> anyhow::Result<()
                 log_index = partial.log.log_index,
                 "litkey reconciler: repair failed, will retry next tick: {e:?}"
             );
+        }
+    }
+    retry_due_payments(stripe, pool, None).await
+}
+
+/// Reserve due rows before doing external work. Claims and the background
+/// worker share the same per-event cooldown, including on lookup errors.
+pub(crate) async fn retry_due_payments(
+    stripe: &StripeClient,
+    pool: &PgPool,
+    claim: Option<(&str, &str)>,
+) -> anyhow::Result<()> {
+    let mut query = sqlx::QueryBuilder::new(
+        "WITH due AS (SELECT id FROM litkey_payments
+         WHERE status IN ('paused', 'no_customer') AND retry_after <= now()",
+    );
+    if let Some((tx_hash, wallet)) = claim {
+        query
+            .push(" AND chain_id = ")
+            .push_bind(chain::BASE_CHAIN_ID)
+            .push(" AND tx_hash = ")
+            .push_bind(tx_hash)
+            .push(" AND wallet_address = ")
+            .push_bind(wallet);
+    }
+    query.push(" ORDER BY retry_after, id LIMIT 100 FOR UPDATE SKIP LOCKED)
+         UPDATE litkey_payments p SET
+           retry_after = now() + LEAST(interval '24 hours', interval '5 minutes' * (1 << p.retry_backoff)),
+           retry_backoff = LEAST(9, p.retry_backoff + 1)
+         FROM due WHERE p.id = due.id RETURNING p.id");
+    let ids = query.build_query_scalar::<i64>().fetch_all(pool).await?;
+    for id in ids {
+        if let Err(e) = chain::retry_unsettled_payment(pool, stripe, id).await {
+            tracing::warn!(payment_id = id, "litkey payment retry failed: {e:?}");
         }
     }
     Ok(())

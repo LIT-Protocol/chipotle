@@ -31,6 +31,26 @@ fn db_url() -> Option<String> {
         .filter(|u| !u.trim().is_empty())
 }
 
+// Give every connection its own payment table, including replacements after
+// a disconnect. The reconciler must only see this test's events.
+async fn isolated_payment_pool(url: &str) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query(
+                    "CREATE TEMP TABLE litkey_payments (LIKE public.litkey_payments INCLUDING ALL)",
+                )
+                .execute(conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await
+        .unwrap()
+}
+
 /// Insert a partial credited row (`stripe_balance_transaction_id` NULL) for
 /// a distinct `tx_hash`, back-dating `credited_at` by `age`. Returns the
 /// tx_hash used.
@@ -99,7 +119,7 @@ async fn reconciler_completes_partial_credit() {
     let stripe = StripeClient::new(key).unwrap();
     let cust =
         crate::billing::setup_intent_tests::ensure_unique_customer(&stripe, TEST_WALLET).await;
-    let pool = PgPool::connect(&url).await.unwrap();
+    let pool = isolated_payment_pool(&url).await;
 
     let tx_hash = "0x1111111111111111111111111111111111111111111111111111111111111111";
     seed_partial(&pool, &cust, tx_hash, 1, Duration::minutes(5)).await;
@@ -132,7 +152,7 @@ async fn claim_path_completes_partial_credit_synchronously() {
     let stripe = StripeClient::new(key).unwrap();
     let cust =
         crate::billing::setup_intent_tests::ensure_unique_customer(&stripe, TEST_WALLET).await;
-    let pool = PgPool::connect(&url).await.unwrap();
+    let pool = isolated_payment_pool(&url).await;
 
     let tx_hash = "0x4444444444444444444444444444444444444444444444444444444444444444";
     seed_partial(&pool, &cust, tx_hash, 4, Duration::seconds(1)).await;
@@ -175,7 +195,7 @@ async fn reconciler_skips_fresh_partial() {
     let stripe = StripeClient::new(key).unwrap();
     let cust =
         crate::billing::setup_intent_tests::ensure_unique_customer(&stripe, TEST_WALLET).await;
-    let pool = PgPool::connect(&url).await.unwrap();
+    let pool = isolated_payment_pool(&url).await;
 
     let tx_hash = "0x2222222222222222222222222222222222222222222222222222222222222222";
     seed_partial(&pool, &cust, tx_hash, 2, Duration::seconds(1)).await;
@@ -207,7 +227,7 @@ async fn reconciler_skips_partial_past_idempotency_window() {
     let stripe = StripeClient::new(key).unwrap();
     let cust =
         crate::billing::setup_intent_tests::ensure_unique_customer(&stripe, TEST_WALLET).await;
-    let pool = PgPool::connect(&url).await.unwrap();
+    let pool = isolated_payment_pool(&url).await;
 
     let tx_hash = "0x3333333333333333333333333333333333333333333333333333333333333333";
     seed_partial(&pool, &cust, tx_hash, 3, Duration::hours(24)).await;
