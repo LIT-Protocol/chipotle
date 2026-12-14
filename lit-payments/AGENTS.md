@@ -4,9 +4,10 @@
 Ops-facing billing service, deployed outside the TEE (Railway). Provides magic-link
 auth, the admin credit portal, the LITKEY payment gateway, auto top-up (off-session
 card charges when a customer's balance drops below a threshold), enterprise billing,
-and a gas funder. Source is organized by domain: `auth/`, `auto_topup/`, `billing/`,
-`enterprise/`, `gas_funder/`, `internal/`, `portal/`. See `plans/lit-payments-app.md`
-and `plans/auto-top-up.md` for design.
+a gas funder, dashboard password-login auth, and the post-quantum key-envelope store
+(`/pq/v1/*`). Source is organized by domain: `auth/`, `auto_topup/`, `billing/`,
+`dashboard_auth/`, `enterprise/`, `gas_funder/`, `internal/`, `portal/`, `pq_store/`.
+See `plans/lit-payments-app.md` and `plans/auto-top-up.md` for design.
 
 ## Stack & Tooling
 - Toolchain: Rust 1.91 (required by alloy)

@@ -33,6 +33,15 @@ async fn rocket() -> _ {
     if let Err(e) = auth::used_link::purge_expired(&pool).await {
         tracing::warn!("used magic-link purge on boot failed: {e}");
     }
+    // Same for expired PQ operation grants (retain CLOCK_SKEW_SECONDS margin).
+    if let Err(e) = lit_payments::pq_store::db::purge_expired_grants(
+        &pool,
+        lit_payments::pq_store::now_unix() - lit_payments::pq_store::CLOCK_SKEW_SECONDS,
+    )
+    .await
+    {
+        tracing::warn!("pq_store expired grant purge on boot failed: {e}");
+    }
 
     let mailer = mail::Mailer::new(
         cfg.resend_api_key.clone(),
@@ -74,6 +83,14 @@ async fn rocket() -> _ {
         }
         None => tracing::info!("dashboard auth disabled (DASHBOARD_AUTH_SECRET unset)"),
     }
+    match &cfg.pq_store {
+        Some(pq) => {
+            tracing::info!(config = ?pq, "pq_store enabled");
+            lit_payments::pq_store::spawn_grant_purger(pool.clone());
+        }
+        None => tracing::info!("pq_store disabled (PQ_STORE_ENCRYPTION_KEY unset)"),
+    }
+    let pq_rate_limit = lit_payments::pq_store::PqStoreRateLimiter::new();
 
     // Codex P1 (Phase 8): exact-match CORS allowlist driven by
     // `cors_allowed_origins`. The prior config used
@@ -113,6 +130,7 @@ async fn rocket() -> _ {
         .manage(stripe)
         .manage(auth_resolver)
         .manage(per_customer_mutex)
+        .manage(pq_rate_limit)
         .mount(
             "/",
             routes![
@@ -143,6 +161,7 @@ async fn rocket() -> _ {
             ],
         )
         .mount("/", lit_payments::dashboard_auth::routes::routes())
+        .mount("/", lit_payments::pq_store::routes::routes())
         .mount("/static", FileServer::from("static"))
         .register(
             "/",

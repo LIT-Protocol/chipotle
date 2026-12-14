@@ -1,0 +1,277 @@
+---
+title: "Post-Quantum Encryption"
+description: "Protect encrypted data against Harvest Now, Decrypt Later (HNDL) on Lit Chipotle today using X-Wing (X25519 + ML-KEM-768) in a Lit Action — with zero changes to Chipotle, an optional independent non-EC split secret, and a zero-re-encryption migration path as Lit upgrades signing alongside Ethereum."
+---
+
+An adversary who records classical elliptic-curve ciphertexts today can store them until a cryptographically relevant quantum computer (CRQC) exists and decrypt them retroactively — **Harvest Now, Decrypt Later (HNDL)**.
+
+You do not have to wait for post-quantum blockchains to stop HNDL. Because Lit Actions can [import pinned ES modules from jsDelivr](/lit-actions/imports) and have native WebCrypto (`crypto.subtle`), you can run **post-quantum hybrid encryption (`X-Wing` — an IETF draft hybrid KEM combining `X25519` with NIST FIPS 203 `ML-KEM-768` + `AES-256-GCM`)** on Chipotle today with zero modifications to the Lit runtime.
+
+## Confidentiality now, signatures with Ethereum
+
+Post-quantum migration splits cleanly across two different timelines:
+
+| Property | Threat timeline | What you need today |
+| --- | --- | --- |
+| **Confidentiality (encryption)** | **Retroactive (HNDL).** Ciphertexts recorded in 2026 can be broken years later if their key exchange or decryption key depends on elliptic curves. | **Deploy post-quantum KEMs now** (`X-Wing` / `ML-KEM-768` + `AES-256-GCM`), and make sure the decryption key cannot be re-derived from any exposed elliptic-curve key. |
+| **Authentication (signatures, governance, attestation)** | **Real-time only.** A future quantum computer cannot retroactively forge an ECDSA check that was verified today. | Keep Ethereum-compatible ECDSA today (`AccountConfig` on Base, Safe multisig `DstackApp`, AMD SEV-SNP attestation, TLS certificates, key-binding signatures). **Upgrade native signing before Q-Day in lockstep with Ethereum's hash-based PQ standard (`SLH-DSA` / `leanSPHINCS`).** |
+
+This is the same separation used across modern TLS (`X25519MLKEM768` key exchange paired with ECDSA certificates) and Signal (PQXDH). Both `api2.chipotle.litprotocol.com` (negotiating `X25519MLKEM768` + `TLS_AES_128_GCM_SHA256`) and `payments.litprotocol.com` (negotiating `X25519MLKEM768` + `TLS_AES_256_GCM_SHA384`) support hybrid PQ TLS 1.3 **opportunistically** — modern clients (Node 24+ / OpenSSL 3.5+ / Chrome / BoringSSL / `rustls`) negotiate `X25519MLKEM768` automatically, while older classical-only clients fall back to `X25519`.
+
+---
+
+## The root-of-trust trap: do not derive PQ keys from Lit's EC keys
+
+The most natural first attempt at post-quantum encryption in a Lit Action is deterministic key derivation — feeding `Lit.Actions.getLitActionPrivateKey()` or `Lit.Actions.getPrivateKey({ pkpId })` into HKDF to seed an ML-KEM keypair.
+
+**Do not do that if you want real HNDL protection.** Even though the stored ciphertext uses ML-KEM + AES-256-GCM, both deterministic paths inherit an offline quantum break:
+
+1. **Action identity keys (`getLitActionPrivateKey`) are exposed at the leaf.**
+   `Lit.Actions.getLitActionPublicKey({ ipfsId })` returns the secp256k1 public key for *any* CID with no authentication. An adversary can query that public key today, wait for a CRQC, run Shor's algorithm offline to recover the 32-byte scalar, and re-derive the ML-KEM secret key.
+2. **PKPs (`getPrivateKey` and built-in `Lit.Actions.Encrypt`) are exposed at the KMS ancestor.**
+   Even if a vault PKP never signs an ECDSA transaction (so its leaf secp256k1 public key stays hidden behind its 20-byte Ethereum address), Chipotle derives PKP keys from dstack's `GetKey` (`keccak256(dstack.get_key("v1/" + derivation_path, "client"))`). Today, dstack's KMS derives child keys from `k256_app_key` and `kms_root` — secp256k1 keys whose public keys are published on Base (`DstackKms.kmsInfo()`) and in `GET /attestation/v2` — and each PKP's `derivation_path` is public on Base (`AccountConfig`). Breaking that EC ancestor offline on Q-Day recovers the PKP secret and any key deterministically derived from it, including built-in `Lit.Actions.Encrypt` AES keys.
+
+<Warning>
+  Adding ML-KEM on top of a seed deterministically derived from an exposed secp256k1 hierarchy gives **zero** offline HNDL protection. Your PQ decryption key must come from **independent randomness** — never from Lit's EC key tree.
+</Warning>
+
+---
+
+## The architecture: random PQ keypair + private key-envelope store + optional split secret
+
+Instead of deriving the PQ secret key from an EC key, generate a **truly random 32-byte X-Wing seed** inside the TEE using `crypto.getRandomValues()`, and wrap that tiny 32-byte seed in an authenticated **AES-256-GCM** envelope (`wrappedSeed`, ~380 bytes).
+
+Because Chipotle Lit Actions are stateless, `wrappedSeed` must live in a private store separate from your public ciphertexts. You can either use **Lit's hosted private key-envelope store (`/pq/v1/*` on `lit-payments`, backed by Postgres on Railway)** — where the Lit Action POSTs and fetches `wrappedSeed` **directly from inside the TEE over `X25519MLKEM768` + `TLS_AES_256_GCM_SHA384`** so `wrappedSeed` never touches the client — or store `wrappedSeed` in your own private database.
+
+Inside the **exact same action**, you choose between two security tiers (plus an optional per-key non-EC `fetchSecret` on the hosted store):
+
+| Mode | Wrapping key inside the TEE | Where `wrappedSeed` lives | Exact HNDL guarantee & conditions |
+| --- | --- | --- | --- |
+| **Mode 1: `pkp-only`** *(default)* | `HKDF-SHA256(pkpKey)` (`wrapSource: "dstack-k256-pkp/v1"`) | Lit's `/pq/v1/*` store on `lit-payments` (encrypted a **second time** at rest under Railway's versioned pure-symmetric `PQ_STORE_ENCRYPTION_KEY`, gated by a CID-pinned store origin + mandatory single-use tenant grant + CID signature) — or your own private DB. | **Offline public ciphertext protection, conditional on pre-Q-Day migration:** Because the X-Wing seed is random, breaking Lit's EC root offline yields nothing from harvested public ciphertexts alone. However, today the live `/pq/v1/keys/<id>/fetch` gate relies on EC-derived credentials (CID key + Chipotle API keys). Hosted `pkp-only` therefore holds against a live Q-Day adversary **provided** that before a CRQC exists: (1) `wrappedSeed` was never exfiltrated earlier, and (2) EC-only fetch is retired (`PQ_STORE_DISABLE_EC_FETCH=true` or non-EC `fetchSecret` / PQ action credential) and keys are re-wrapped onto a non-EC root. |
+| **Mode 2: `split`** *(optional hardened)* | `HKDF-SHA256(pkpKey \|\| externalSecret)` | Same — or **even if `wrappedSeed` itself leaks publicly** | **Unconditional zero-gap HNDL** *(subject to hybrid PQ TLS when transmitting `externalSecret` to the TEE)*: `externalSecret` is 256 bits of independent non-EC entropy (HSM/KMS secret, Argon2id passphrase, WebAuthn PRF output, or Shamir share). Even a simultaneous Railway compromise + Q-Day break of every EC key in Lit/dstack cannot unwrap the seed without `externalSecret`. |
+
+Both modes bind `v`, `alg`, `mode`, `wrapSource`, `pkpId`, `keyId`, `authorizedDecryptor`, and `pkpMac` (a PKP-derived HMAC verifying on-chain PKP group possession) into AES-256-GCM **AAD (Additional Authenticated Data)**. A `split` key can never be downgraded to `pkp-only`, and `authorizedDecryptor` cannot be stripped without failing decryption.
+
+```
+  1. KEYGEN (once, inside TEE ──► direct TEE POST to lit-payments /pq/v1/keys)
+     owner ──(BillingOwnerAuth)──► POST /pq/v1/grants (op:"put", single-use, aud + CID + PKP pinned)
+     owner ──(storeGrant)────────► TEE action (ALLOWED_STORE_ORIGINS pinned in CID):
+       ├─ seed = crypto.getRandomValues(32)             ← independent of all EC keys
+       ├─ { publicKey } = X-Wing.keygen(seed)           ← 1216 B (ML-KEM-768 + X25519)
+       ├─ wrappedSeed = AES-256-GCM(HKDF(pkpKey [|| externalSecret]), seed, AAD)
+       ├─ POST /pq/v1/keys (grant + aud-bound CID sig over X25519MLKEM768 + AES-256-GCM TLS)
+       │    └─► lit-payments encrypts at rest under versioned PQ_STORE_ENCRYPTION_KEY -> Postgres
+       └─ returns { keyId, publicKey, wrapSource, keyBinding } ← wrappedSeed stays off client
+
+  2. ENCRYPT (100% offline client-side — zero call to Lit or Railway)
+     verifyKeyBinding(bundle, { expectedActionAddress, expectedPkpId })
+     { kemCt, sharedSecret } = X-Wing.encapsulate(verified.publicKey)
+     dek = HKDF-SHA256(sharedSecret, salt = kemCt, info)
+     ct  = AES-256-GCM(dek, iv, aad, plaintext)
+           └──► ciphertext                              ← publish on IPFS / on-chain / S3
+
+  3. DECRYPT (inside TEE, over hybrid PQ TLS)
+     client ──(BillingAuth)──► POST /pq/v1/grants (op:"fetch", 60s single-use, tenant + CID bound)
+     client creates ephemeral X-Wing keypair (ephPk, ephSk)
+       ──► action signs aud + grantId -> POST /pq/v1/keys/<keyId>/fetch
+           (redeems single-use grant in Postgres; optionally checks non-EC fetchSecret)
+       ──► checks decryptor policy BEFORE requesting Vault PKP
+       ──► calls getPrivateKey + verifies pkpMac + unwraps seed (enforces AAD)
+       ──► decapsulates & decrypts inside TEE
+       ──► re-encrypts plaintext to ephPk (or consumes it strictly inside TEE)
+     client opens encryptedResponse locally with ephSk
+```
+
+### Hosted private key-envelope store (`/pq/v1/*` on `lit-payments`)
+
+Lit's `lit-payments` service exposes an opt-in `/pq/v1/*` key-envelope store backed by Railway Postgres (enabled by setting `PQ_STORE_ENCRYPTION_KEY`; rate-limited per IP and per account):
+
+| Endpoint | Caller | Auth & Guarantees |
+| --- | --- | --- |
+| `POST /pq/v1/grants` | Client / backend | `BillingAuth` (resolved on-chain against `AccountConfig` for both API keys and `X-Wallet-Auth`). Mints a single-use, audience- & tenant-bound HMAC grant (`op: "put" \| "update" \| "delete" \| "rotate_actions"` requires account owner credentials; `op: "fetch"` also accepts scoped usage keys). |
+| `POST /pq/v1/keys` | **Lit Action (TEE)** | Atomically redeems the single-use `put` grant in Postgres + verifies audience-bound CID signature (`auth.alg: "eip191-secp256k1"`, covering `publicKeySha256`, `wrapSource`, `wrappedSeedSha256`, optional `fetchSecretSha256`, and optional lock flags). Encrypts `wrappedSeed` a second time at rest under `PQ_STORE_ENCRYPTION_KEY` (versioned keyring, AAD = `kv{version} \| key_id \| owner_wallet`). |
+| `POST /pq/v1/keys/<id>/fetch` | **Lit Action (TEE)** | Atomically redeems a 60s single-use `fetch` grant + verifies audience-bound CID signature against the allowlist and tenant. Enforces optional per-key non-EC `fetch_secret` and the `PQ_STORE_DISABLE_EC_FETCH` pre-Q-Day kill switch. |
+| `PUT /pq/v1/keys/<id>` | **Lit Action (TEE)** | Atomically redeems a 60s single-use `update` grant + audience-bound CID signature + compare-and-swap (`prev_wrapped_seed_sha256`). Safely updates `pkp_id`, `mode`, `wrap_source`, and `wrapped_seed` during `rewrap` without schema changes. |
+| `POST /pq/v1/keys/<id>/delete` | **Lit Action (TEE)** | Atomically redeems a 60s single-use `delete` grant + audience-bound CID signature. The action also proves Vault PKP group possession (`getPrivateKey` + `pkpMac`) and `authorizedDecryptor` auth before calling delete. |
+| `POST /pq/v1/keys/<id>/actions` | **Lit Action (TEE)** | Action-signed successor path (`op: "rotate_actions"`): allows a locked key's currently allowlisted CID to rotate `allowed_action_addresses` (e.g. migrating to a newer CID or PQ auth version) once the action's policy passes. |
+| `GET /pq/v1/keys` | Client / dashboard | `BillingAuth`. Lists key metadata (`wrap_source`, `enc_key_version`, `has_fetch_secret`, `lock_allowlist`, `lock_owner_delete`, `expires_at`) — **never** returns `wrapped_seed` or `fetch_secret_sha256`. |
+| `PATCH /pq/v1/keys/<id>/actions` | Account owner | `BillingOwnerAuth`. Rotates `allowed_action_addresses` unless `lock_allowlist` is enabled (and not expired). |
+| `DELETE /pq/v1/keys/<id>` | Account owner | `BillingOwnerAuth`. Deletes `wrapped_seed` from Postgres unless `lock_owner_delete` is enabled (and not expired). |
+
+<Note>
+  **Store origin pinning & locked keys:** `action/pqVault.js` hardcodes `ALLOWED_STORE_ORIGINS` directly in its immutable CID and binds `aud` into every signed store request so callers cannot redirect signed requests to an untrusted host. When a key is created with owner consent (`allow_lock: true`) and `lockAllowlist` / `lockOwnerDelete`, the account owner can no longer inject an arbitrary EOA into the allowlist or unilaterally delete the row. Note what locking does and does **not** guarantee: it provides **confidentiality against the account owner** on the store, not unconditional **availability** (the owner still controls on-chain Chipotle group membership for the PKP and CID), and because a public CID's action identity is shared across accounts, access control relies on the action verifying `pkpMac` + `authorizedDecryptor` together with the store's tenant-bound grant.
+</Note>
+
+<Note>
+  **Key rotation & disaster recovery for `PQ_STORE_ENCRYPTION_KEY`:** Because hosted mode makes Railway Postgres the sole store of customer `wrappedSeed` rows unless opted out, back up `PQ_STORE_ENCRYPTION_KEY` in an external KMS/vault. The store supports zero-downtime key rotation via `PQ_STORE_KEY_VERSION`, `PQ_STORE_PREVIOUS_ENCRYPTION_KEYS="1:<old_key>"`, and `db::reencrypt_stale_envelopes`. Security-conscious owners can also pass `returnWrappedSeed: true` (`--return-wrapped-seed`) at keygen to keep an offline disaster-recovery backup of `wrappedSeed`.
+</Note>
+
+---
+
+## End-to-end threat model
+
+| Attack surface | Classical Lit / HPKE | Mode 1 (`pkp-only`, hosted) | Mode 2 (`split`) or `pkp-only` + `fetchSecret` |
+| --- | --- | --- | --- |
+| **Public ciphertexts harvested today** (IPFS, on-chain, leaked S3) | Broken on Q-Day | **PQ-safe** *(conditional: requires retiring EC-only fetch & re-wrapping off EC root before Q-Day, with no prior envelope capture)* | **PQ-safe** (random X-Wing seed + non-EC factor) |
+| **Client → Lit encrypt traffic recorded today** | Vulnerable on classical TLS | **PQ-safe** (encrypt runs 100% offline client-side; plaintext never sent) | **PQ-safe** |
+| **Client → Lit `js_params` carrying `externalSecret` or `fetchSecret` recorded today** | N/A | N/A (`pkp-only` sends no external secret) | **PQ-safe ONLY with a hybrid PQ TLS client (`X25519MLKEM768`, e.g. Node 24+ / OpenSSL 3.5+).** Both endpoints accept classical `X25519` opportunistically, so an older classical client would leak the secret to a recorder. The example scripts probe TLS and **fail closed** unless hybrid PQ is negotiated. |
+| **Lit → client decrypt traffic recorded today** | Vulnerable on classical TLS | **PQ-safe** (action re-encrypts response to caller's ephemeral X-Wing key; `api2` also negotiates opportunistic `X25519MLKEM768` + `TLS_AES_128_GCM_SHA256`) | **PQ-safe** |
+| **Postgres DB dump leaked today + EC broken on Q-Day** | Broken | **PQ-safe** (`wrappedSeed` is encrypted at rest under pure-symmetric `PQ_STORE_ENCRYPTION_KEY`, kept out of Postgres) | **PQ-safe** |
+| **Full Railway breach (DB + env vars) today + EC broken on Q-Day** | Broken | Vulnerable if attacker captured `wrappedSeed` *before* rewrap (still unreadable today without TEE PKP) | **Mode 2 `split`: PQ-safe** (`externalSecret` never sent to Railway). **`fetchSecret` alone:** protects against live Q-Day fetch, not a prior full Railway DB+env breach. |
+| **Impersonating the action or swapping `publicKey` *today*** | Blocked by `keyBinding` + attestation | **Blocked** (`verifyKeyBinding` checks action CID signer, expected `pkpId`, and that `publicKey`/`keyId`/`mode`/`wrapSource` match the signed payload) | **Blocked** |
+| **Forging on-chain permissions *on Q-Day*** | Vulnerable if chain stays ECDSA | Addressed by upgrading Base/Lit governance + KMS before Q-Day (see below) | Addressed by upgrading before Q-Day |
+
+---
+
+## Step-by-step implementation
+
+The snippets below are abridged from the full runnable example at [`examples/post-quantum-encryption/`](https://github.com/LIT-Protocol/chipotle/tree/main/examples/post-quantum-encryption).
+
+### 1. Import X-Wing in your Lit Action
+
+Pin `@noble/post-quantum@0.7.1/hybrid.js/+esm` from jsDelivr. Chipotle fetches and caches the pinned ESM module in its Deno runtime — no bundler or custom WASM required. Note that a bare versioned jsDelivr `+esm` specifier is trust-on-first-use unless you append an inline `#sha384-<digest>` integrity fragment (see [Module Imports](/lit-actions/imports)) or inline/bundle the library directly into your action source.
+
+```javascript
+// X-Wing = IETF draft hybrid KEM combining ML-KEM-768 (NIST FIPS 203) + X25519 via SHA3-256.
+// Swap for `ml_kem768` or `ml_kem1024` from "@noble/post-quantum@0.7.1/ml-kem.js/+esm"
+// if you prefer pure ML-KEM.
+import { ml_kem768_x25519 } from "@noble/post-quantum@0.7.1/hybrid.js/+esm";
+```
+
+<Note>
+  **Why X-Wing instead of bare ML-KEM?** Hybrid KEMs (`X25519 + ML-KEM-768`) are widely recommended during the post-quantum transition: confidentiality holds as long as *either* Module-LWE (`ML-KEM-768`, FIPS 203) *or* `X25519` stays unbroken. X-Wing also uses a compact 32-byte seed as its secret key, keeping `wrappedSeed` under 400 bytes.
+</Note>
+
+### 2. Generate a random PQ keypair and wrap the seed (Mode 1 or Mode 2)
+
+```javascript
+const WRAP_SOURCE = "dstack-k256-pkp/v1";
+
+async function deriveWrapKey(pkpBytes, externalSecret, { mode, wrapSource, pkpId, keyId }) {
+  // Mode 1 ("pkp-only"): ikm = 32-byte PKP secret.
+  // Mode 2 ("split"):    ikm = 64-byte concat(PKP secret, independent 256-bit non-EC secret).
+  const ikm = mode === "split" ? concatBytes(pkpBytes, externalSecret) : pkpBytes;
+  try {
+    const baseKey = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
+    return await crypto.subtle.deriveKey(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: utf8(`lit-pq/wrap/v1/${mode}`),
+        info: utf8(`wrap-aes256gcm|${wrapSource}|${pkpId}|${keyId}|X-Wing`),
+      },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  } finally {
+    if (ikm !== pkpBytes) ikm.fill(0);
+  }
+}
+```
+
+In `action/pqVault.js`, `wrapSeed` also computes a PKP-derived HMAC (`pkpMac`) and binds `mode`, `wrapSource`, `pkpId`, `keyId`, `authorizedDecryptor`, and `pkpMac` into AES-256-GCM AAD. Before trusting `publicKey`, the client verifies `keyBinding` against **both** the action's CID identity address (fetched directly from Lit via `Lit.Actions.getLitActionWalletAddress({ ipfsId })`) **and** the expected Vault `pkpId`, and encrypts strictly to the verified `payload.publicKey` returned by `verifyKeyBinding`.
+
+### 3. Encrypt 100% offline on the client
+
+Encryption requires **no call to Lit**. Any browser, mobile app, or backend verifies `keyBinding`, encrypts directly to `verified.publicKey`, and publishes the resulting ciphertext anywhere:
+
+```javascript
+import { ml_kem768_x25519 } from "@noble/post-quantum/hybrid.js";
+import { pqEncrypt, verifyKeyBinding } from "./client/pqCrypto.js";
+
+const verified = verifyKeyBinding(pubBundle, {
+  expectedActionAddress: process.env.ACTION_WALLET_ADDRESS,
+  expectedPkpId: process.env.VAULT_PKP_ADDRESS,
+});
+
+const ciphertext = await pqEncrypt(verified.publicKey, "Secret payload", {
+  keyId: verified.keyId,
+  context: { app: "lit-pq-example" },
+});
+```
+
+### 4. Gate, decrypt inside the TEE, and re-encrypt the response
+
+On decrypt, the caller mints a 60-second single-use `fetch` grant (`POST /pq/v1/grants`), generates a single-use **ephemeral X-Wing keypair** locally, and passes `responsePublicKey` to the action. Inside the TEE:
+
+1. Fetch `wrappedSeed` from the CID-pinned store using the single-use `fetch` grant + audience-bound CID signature (and optional non-EC `fetchSecret`).
+2. Enforce your access policy **before** requesting `Lit.Actions.getPrivateKey` (e.g., verify an EIP-191 caller signature bound to `ciphertextHash` + `responsePublicKeyHash` + short expiry, an on-chain token/NFT check, or a JWT).
+3. Fetch the Vault PKP private key, verify `pkpMac`, and unwrap `wrappedSeed` (enforcing `mode`, `wrapSource`, `pkpId`, `keyId`, and `authorizedDecryptor` via GCM AAD).
+4. Reconstruct the X-Wing secret key (`ml_kem768_x25519.keygen(seed)`), decapsulate `kemCt`, and decrypt `ct`.
+5. Either **consume the plaintext strictly inside the TEE** or **re-encrypt the plaintext to `responsePublicKey`** using `X-Wing + AES-256-GCM` so plaintext never crosses the wire back to the client either.
+6. Zero every secret `Uint8Array` in `finally`.
+
+### 5. Zero-re-encryption migration (`rewrap`)
+
+Because the X-Wing seed is independent of the wrapping PKP — and `wrappedSeed` tags its root explicitly via `wrapSource` (`"dstack-k256-pkp/v1"`) — you can migrate `wrappedSeed` inside the TEE via CAS-guarded `PUT /pq/v1/keys/<id>` without touching a single byte of stored ciphertexts:
+
+- **Harden later:** start in Mode 1 (`pkp-only`), then run `op: "rewrap"` with `newExternalSecret` to upgrade the exact same key to Mode 2 (`split`). (`scripts/rewrap.js` persists `PENDING_EXTERNAL_PQ_SECRET` to `.env` before invoking the TEE so a mid-flight network drop never strands a key.)
+- **Rotate keys or PKPs:** rotate `externalSecret` or move `wrappedSeed` to a new Vault PKP.
+- **Upgrade when Lit adopts a PQ KMS root:** unwrap `wrappedSeed` from the legacy EC-rooted PKP, re-wrap it under Lit's new PQ-rooted key (updating `wrapSource` so migration progress is auditable in `GET /pq/v1/keys`), and atomically overwrite the row. All previously stored public ciphertexts keep decrypting seamlessly. *(Note: a `rewrap` protects the stored envelope going forward, not a copy already captured before the migration.)*
+
+---
+
+## Ephemeral compute & key erasure (`delete`)
+
+For workloads like confidential auctions ([`examples/dark-pool`](https://github.com/LIT-Protocol/chipotle/tree/main/examples/dark-pool)), sealed-bid voting, or short-lived AI inference sessions, generate a **fresh random X-Wing keypair per epoch** and call `op: "delete"` (`POST /pq/v1/keys/<id>/delete`) from inside the TEE once the epoch settles.
+
+Deleting the row permanently removes `wrappedSeed` from the live Postgres database so future fetches fail closed. Keep two operational caveats in mind if you need strict cryptographic erasure: (1) a SQL `DELETE` does not immediately scrub historical Postgres WAL archives or point-in-time backups until they age out, and (2) deletion does not revoke a copy captured prior to deletion. For high-assurance ephemeral epochs, combine `delete` with `split` mode (discarding the ephemeral `externalSecret` after settlement) and short database backup retention windows.
+
+---
+
+## Upgrading signatures alongside Ethereum (`SLH-DSA` / `leanSPHINCS`)
+
+Lit Chipotle's on-chain authority (`AccountConfig`, `DstackApp`, and Safe multisig governance) lives on Base and interoperates directly with Ethereum wallets and contracts. Rather than inventing a proprietary post-quantum signature scheme that breaks EVM tooling, Lit will upgrade native signing, PKP accounts, and on-chain governance **in lockstep with Ethereum's post-quantum signature standard** — hash-based stateless signatures derived from NIST FIPS 205 **SLH-DSA (SPHINCS+)** (such as Ethereum's `leanSPHINCS` specification for user accounts and frame transactions).
+
+Because signatures only need to be unforgeable at verification time, your existing on-chain permissions and attestations remain secure today while Ethereum finalizes the standard. The `/pq/v1/*` store is already shaped for this transition (`auth.alg`, `wrap_source`, `PQ_STORE_DISABLE_EC_FETCH`, and `POST /pq/v1/keys/<id>/actions`):
+
+1. **New accounts, PKPs, and on-chain governance** transition to Ethereum's standardized PQ signature scheme (`SLH-DSA` / `leanSPHINCS`).
+2. **KMS root key derivation** moves off exposed EC scalars onto a PQ/symmetric root, and `/pq/v1/*` accepts PQ action credentials alongside `PQ_STORE_DISABLE_EC_FETCH=true`.
+3. **Existing PQ vaults** run one `rewrap` call inside the TEE (updating `wrapSource` atomically via CAS) — **zero re-encryption of historical data**.
+
+If you want to prototype hash-based post-quantum signatures inside a Lit Action today, `@noble/post-quantum@0.7.1/slh-dsa.js/+esm` already runs in Chipotle's Deno runtime:
+
+```javascript
+import { slh_dsa_sha2_128s } from "@noble/post-quantum@0.7.1/slh-dsa.js/+esm";
+
+// Preview: FIPS 205 SLH-DSA (SPHINCS+) inside a Lit Action today.
+// pk: 32 bytes, signature: 7,856 bytes (pure hash-based — no lattices, no EC).
+async function main({ message }) {
+  const { publicKey, secretKey } = slh_dsa_sha2_128s.keygen();
+  const msgBytes = new TextEncoder().encode(message);
+  const signature = slh_dsa_sha2_128s.sign(msgBytes, secretKey);
+  const valid = slh_dsa_sha2_128s.verify(signature, msgBytes, publicKey);
+  secretKey.fill(0);
+  return { valid, publicKeyBytes: publicKey.length, signatureBytes: signature.length };
+}
+```
+
+---
+
+## Operational checklist
+
+- **Never derive PQ decryption keys from `getLitActionPrivateKey()` or `getPrivateKey()`.** Always generate a fresh random seed inside the TEE (`crypto.getRandomValues`).
+- **Keep `ALLOWED_STORE_ORIGINS` pinned in your action source** so the trusted store origin is baked into the immutable IPFS CID.
+- **Verify `keyBinding` against BOTH the action's CID address (from Lit) AND the expected Vault `pkpId`** before encrypting sensitive data, and encrypt strictly to the verified `payload.publicKey`.
+- **Enforce hybrid PQ TLS (`X25519MLKEM768`, Node 24+ / OpenSSL 3.5+) whenever transmitting `externalSecret` or `fetchSecret`** in `js_params`.
+- **Use a dedicated encrypt-only Vault PKP** that never signs ECDSA messages or transactions, and pin the exact action IPFS CID in its group (no wildcard).
+- **Encrypt offline client-side, and pass an ephemeral `responsePublicKey` on decrypt** (or consume plaintext strictly inside the TEE) so plaintext never crosses the wire in either direction.
+- **Request the PKP key last, verify `pkpMac`, and zero every secret buffer in `finally`.**
+
+---
+
+## See it run
+
+<Info>
+  The full runnable example — `action/pqVault.js` (unified `pkp-only` + optional `split` mode, `keygen` / `decrypt` / `rewrap` / `delete` / `rotate_actions`), offline client helpers (`client/pqCrypto.js`), hybrid PQ TLS verifier (`scripts/_tls.js`), an offline test suite (`npm test`), and live Chipotle scripts — lives at [`examples/post-quantum-encryption/`](https://github.com/LIT-Protocol/chipotle/tree/main/examples/post-quantum-encryption) in the repo.
+</Info>
+
+## See also
+
+- [Module Imports](/lit-actions/imports) — version-pinned, integrity-verified jsDelivr imports in Lit Actions
+- [Secrets](/lit-actions/secrets) — the PKP vault model and secret lifecycles
+- [Derived Actions](/lit-actions/derived-actions) — verifying action public keys by CID and stamping policies into immutable code
+- [Signed Data in Untrusted Storage](/lit-actions/signed-storage) — canonical JSON, signed requests, and encrypted action responses
+- [On-Chain KMS](/architecture/verification/onchain-kms) — how Base contracts gate TEE key release

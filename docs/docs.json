@@ -46,6 +46,7 @@
               "lit-actions/derived-actions",
               "lit-actions/signed-storage",
               "lit-actions/secrets",
+              "lit-actions/post-quantum-encryption",
               "lit-actions/limits",
               {
                 "group": "Migration",

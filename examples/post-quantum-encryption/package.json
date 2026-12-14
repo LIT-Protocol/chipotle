@@ -1,0 +1,20 @@
+{
+  "name": "post-quantum-encryption",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Lit Action example: Post-quantum hybrid encryption (X-Wing = X25519 + ML-KEM-768 + AES-256-GCM) with TEE-generated random keys, unified PKP-wrapped + optional independent non-EC split-secret protection, client-side encryption, ephemeral PQ decrypt responses, and zero-re-encryption key migration.",
+  "scripts": {
+    "test": "node --test test/pqVault.test.js",
+    "setup": "node scripts/setup.js",
+    "keygen": "node scripts/keygen.js",
+    "encrypt": "node scripts/encrypt.js",
+    "decrypt": "node scripts/decrypt.js",
+    "rewrap": "node scripts/rewrap.js",
+    "delete": "node scripts/delete.js"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.7.1",
+    "ethers": "^6.13.0"
+  }
+}

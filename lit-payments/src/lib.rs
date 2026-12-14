@@ -18,4 +18,5 @@ pub mod litkey_reconciler;
 mod litkey_reconciler_tests;
 pub mod mail;
 pub mod portal;
+pub mod pq_store;
 pub mod rate;
