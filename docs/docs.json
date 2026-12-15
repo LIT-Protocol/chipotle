@@ -22,6 +22,12 @@
             ]
           },
           {
+            "group": "Confidential AI",
+            "pages": [
+              "ai/overview"
+            ]
+          },
+          {
             "group": "Management",
             "pages": [
               "management/api_keys",
