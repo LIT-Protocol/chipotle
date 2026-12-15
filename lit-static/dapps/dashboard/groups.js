@@ -2,9 +2,12 @@
  * Groups — CRUD, table rendering, multi-select builders.
  */
 
-import { getEffectiveApiKey, isAuthenticated, getClient, getGroupsStore, setGroupsStore, getWalletsStore, getActionsStore, setStat, updateStatCards, LIST_PAGE_SIZE, getMode, getChainSecuredHash, getChainSecuredWallet, getBaseUrl, getChainSecuredRpcUrl } from './auth.js';
+import { getEffectiveApiKey, isAuthenticated, getClient, getGroupsStore, setGroupsStore, getWalletsStore, getActionsStore, setStat, updateStatCards, LIST_PAGE_SIZE, getListSession } from './auth.js';
 import { escapeHtml, showStatus, hideStatus, showActionProgress, closeActionProgress, openModal, closeModal, confirmDelete, formatError, logError, ICON_PENCIL, ICON_TRASH, warnBadge } from './ui-utils.js';
 
+import { getActionsState, loadActions } from './actions.js';
+import { getWalletsState, loadWallets } from './wallets.js';
+import { listAll } from './permission-lists.js';
 import { populateWildcardWarnings } from './wildcard-warnings.js';
 
 // ----- Multi-select builders -----
@@ -99,7 +102,8 @@ export function attachGroupMultiSelectLogic(id, allowAll = true) {
   const wrap = document.getElementById(id);
   if (!wrap) return;
   const trigger = wrap.querySelector('.ms-trigger');
-  const allCb = allowAll ? wrap.querySelector('input[value="0"]') : null;
+  const allCb = allowAll ? wrap.querySelector('input[value="0"]') ||
+    wrap.querySelector('input[value="0x0000000000000000000000000000000000000000"]') : null;
 
   trigger.addEventListener('click', (e) => {
     e.preventDefault();
@@ -144,11 +148,6 @@ function selectAllInMultiSelect(id) {
 
 let groupRenderVersion = 0;
 
-function warningSession() {
-  return JSON.stringify([getEffectiveApiKey(), getMode(), getChainSecuredHash(),
-    getChainSecuredWallet(), getBaseUrl(), getChainSecuredRpcUrl()]);
-}
-
 export function renderGroupsTable(items) {
   const version = ++groupRenderVersion;
   const tbody = document.getElementById('groups-tbody');
@@ -187,9 +186,9 @@ export function renderGroupsTable(items) {
     rows.push({ groupId: normalizeGroupId(item.id), slot: tr.querySelector('.warn-slot') });
   });
   if (!isAuthenticated()) return;
-  const session = warningSession();
+  const session = getListSession();
   const apiKey = getEffectiveApiKey();
-  const isCurrent = () => version === groupRenderVersion && isAuthenticated() && session === warningSession();
+  const isCurrent = () => version === groupRenderVersion && isAuthenticated() && session === getListSession();
   void populateWildcardWarnings({
     rows, getClient, apiKey, pageSize: Number(LIST_PAGE_SIZE), isCurrent,
     onWarning: ({ slot }) => {
@@ -204,7 +203,7 @@ export function renderGroupsTable(items) {
 
 export async function loadGroups() {
   const version = ++groupRenderVersion;
-  const session = warningSession();
+  const session = getListSession();
   const apiKey = getEffectiveApiKey();
   if (!isAuthenticated()) return;
   hideStatus('groups-status');
@@ -213,7 +212,7 @@ export async function loadGroups() {
   try {
     const client = await getClient();
     const items = await client.listGroups({ apiKey, pageNumber: '0', pageSize: LIST_PAGE_SIZE });
-    if (version !== groupRenderVersion || session !== warningSession() || !isAuthenticated()) return [];
+    if (version !== groupRenderVersion || session !== getListSession() || !isAuthenticated()) return [];
     setGroupsStore(items);
     renderGroupsTable(items);
     setStat('groups', items.length);
@@ -257,12 +256,26 @@ async function confirmAndRemoveGroup(item) {
 // Re-check the boxes in a multi-select that match `values`. `wrap` is the
 // captured .ms-wrap node (not an id) so a stale async caller can verify the
 // modal wasn't closed/rebuilt out from under it via wrap.isConnected.
-function preSelectMultiSelect(wrap, values) {
+export function preSelectMultiSelect(wrap, values) {
   if (!wrap || !wrap.isConnected || !values || !values.length) return;
   const valSet = new Set(values.map(String));
   wrap.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
-    if (valSet.has(cb.value)) cb.checked = true;
+    if (valSet.delete(cb.value)) cb.checked = true;
   });
+  // Group grants can exist independently of account metadata. Preserve the
+  // returned identifiers even when the account has no corresponding option.
+  for (const value of valSet) {
+    const label = document.createElement('label');
+    label.className = 'ms-option';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.value = value;
+    input.checked = true;
+    const text = document.createElement('span');
+    text.textContent = value + ' (not listed)';
+    label.append(input, text);
+    wrap.querySelector('.ms-dropdown').appendChild(label);
+  }
   updateMultiSelectSummary(wrap.id);
 }
 
@@ -280,30 +293,32 @@ async function preselectGroupPermissions(item) {
   const groupId = normalizeGroupId(item.id);
   const pkpWrap = document.getElementById('modal-group-pkp-ids');
   const cidWrap = document.getElementById('modal-group-cid-hashes');
-  let client;
-  try {
-    client = await getClient();
-  } catch (e) {
-    logError('preselectGroupPermissions:getClient', e);
-    return;
-  }
-  try {
-    const wallets = await client.listWalletsInGroup({ apiKey, groupId, pageNumber: '0', pageSize: LIST_PAGE_SIZE });
-    preSelectMultiSelect(pkpWrap, wallets.map((w) => w.wallet_address));
-  } catch (e) {
-    logError('preselectGroupPkps', e);
-  }
-  try {
-    const actions = await client.listActions({ apiKey, groupId, pageNumber: '0', pageSize: LIST_PAGE_SIZE });
-    // A group that permits "All" actions comes back as the "n/a" wildcard id;
-    // map it to "0" so the modal's All checkbox preselects.
-    preSelectMultiSelect(cidWrap, actions.map((a) => (a.id === WILDCARD_ITEM_ID ? '0' : a.id)));
-  } catch (e) {
-    logError('preselectGroupCids', e);
-  }
+  const session = getListSession();
+  const isCurrent = () => cidWrap.isConnected && isAuthenticated() && session === getListSession();
+  const client = await getClient();
+  const [wallets, actions] = await Promise.all([
+    listAll(client, 'listWalletsInGroup', { apiKey, groupId }, isCurrent),
+    listAll(client, 'listActions', { apiKey, groupId }, isCurrent),
+  ]);
+  if (!isCurrent()) return false;
+  preSelectMultiSelect(pkpWrap, wallets.map((w) => w.wallet_address));
+  preSelectMultiSelect(cidWrap, actions.map((a) => a.id === WILDCARD_ITEM_ID ? '0' : a.id));
+  return true;
 }
 
 function openGroupModal(item = null) {
+  if (getActionsState() === 'idle') void loadActions();
+  if (getWalletsState() === 'idle') void loadWallets();
+  const states = [getActionsState(), getWalletsState()];
+  if (!states.every((state) => state === 'ready')) {
+    const message = states.includes('failed')
+      ? 'Could not load all actions and wallets. Reload the failed list before editing groups.'
+      : 'Actions and wallets are still loading. Try again in a moment.';
+    showStatus('groups-status', message, 'error');
+    return;
+  }
+  const session = getListSession();
+  hideStatus('groups-status');
   const isEdit = item != null;
   const nameId = isEdit ? 'modal-edit-group-name' : 'modal-group-name';
   const descId = isEdit ? 'modal-edit-group-desc' : 'modal-group-desc';
@@ -333,14 +348,58 @@ function openGroupModal(item = null) {
   const cancelBtn = modalFooter.querySelector('#modal-cancel-btn');
   const saveBtn = modalFooter.querySelector('#modal-save-btn');
 
-  attachGroupMultiSelectLogic('modal-group-pkp-ids');
-  attachGroupMultiSelectLogic('modal-group-cid-hashes');
-  // When editing, load the group's saved PKP/action permissions back into the
-  // multi-selects (fire-and-forget; guarded against the modal being closed).
-  if (isEdit) void preselectGroupPermissions(item);
+  const message = document.createElement('p');
+  message.setAttribute('role', 'alert');
+  modalBody.appendChild(message);
+  function validateCounts() {
+    const wallets = getSelectedStringValues('modal-group-pkp-ids').length;
+    const cids = getSelectedStringValues('modal-group-cid-hashes');
+    const actions = cids.length;
+    // AccountConfig.addGroup and updateGroup each accept at most 10 of each.
+    saveBtn.disabled = wallets > 10 || actions > 10;
+    message.textContent = saveBtn.disabled
+      ? `Selected ${wallets} wallets and ${actions} actions. Saving requires at most 10 of each. Cancel to keep the current permissions.`
+      : '';
+    // The group view returns metadata, so an unregistered hash can also
+    // appear as the zero sentinel. Make the effect of writing it explicit.
+    if (!saveBtn.disabled && cids.includes('0')) {
+      message.textContent = 'Saving with All selected permits every action. If you expected specific CIDs, cancel and verify the group before editing.';
+    }
+  }
+  const pickers = modalBody.querySelectorAll('.ms-wrap');
+  function enableEditing() {
+    pickers.forEach((picker) => {
+      picker.inert = false;
+      attachGroupMultiSelectLogic(picker.id);
+      picker.addEventListener('change', validateCounts);
+    });
+    allOptsBtn.disabled = false;
+    validateCounts();
+  }
+  // updateGroup replaces permissions. Never submit a partial prefill.
+  if (isEdit) {
+    saveBtn.disabled = allOptsBtn.disabled = true;
+    pickers.forEach((picker) => { picker.inert = true; });
+    message.textContent = 'Loading saved permissions…';
+    preselectGroupPermissions(item).then((ready) => {
+      if (!saveBtn.isConnected) return;
+      if (!ready) {
+        closeModal();
+        return;
+      }
+      enableEditing();
+    }).catch((error) => {
+      if (!saveBtn.isConnected) return;
+      logError('preselectGroupPermissions', error);
+      message.textContent = 'Could not load all saved permissions. Refresh the dashboard and try again.';
+    });
+  } else {
+    enableEditing();
+  }
   if (allOptsBtn) allOptsBtn.addEventListener('click', () => {
     selectAllInMultiSelect('modal-group-pkp-ids');
     selectAllInMultiSelect('modal-group-cid-hashes');
+    validateCounts();
   });
   if (cancelBtn) cancelBtn.addEventListener('click', closeModal);
   if (saveBtn) saveBtn.addEventListener('click', async () => {
@@ -349,8 +408,9 @@ function openGroupModal(item = null) {
     const pkpIdsPermitted = getSelectedStringValues('modal-group-pkp-ids');
     const cidHashesPermitted = getSelectedStringValues('modal-group-cid-hashes');
     const apiKey = getEffectiveApiKey();
-    if (!isAuthenticated()) {
-      showStatus('groups-status', 'Log in first.', 'error');
+    if (!isAuthenticated() || session !== getListSession()) {
+      closeModal();
+      showStatus('groups-status', 'Session changed. Reopen the group to continue.', 'error');
       return;
     }
     saveBtn.disabled = true;
@@ -359,7 +419,7 @@ function openGroupModal(item = null) {
     try {
       const client = await getClient();
       if (isEdit) {
-        const id = String(Number(item.id));
+        const id = normalizeGroupId(item.id);
         showActionProgress('Updating group', `Updating group "${name}".`);
         await client.updateGroup({ apiKey, groupId: id, name, description: desc, pkpIdsPermitted, cidHashesPermitted });
       } else {
