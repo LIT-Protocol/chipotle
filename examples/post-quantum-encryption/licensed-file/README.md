@@ -1,0 +1,75 @@
+# Open the same encrypted file after a signer change
+
+A publisher grants one signer access to an encrypted file, replaces that signer
+and then revokes access. Only the license changes. The encrypted file, encrypted
+data encryption key (DEK), vault public key and wrapped seed stay the same.
+
+## Try it locally
+
+From `examples/post-quantum-encryption/` with Node.js 24+ and
+[Foundry](https://getfoundry.sh/) (`forge` and `anvil`) on your path, run
+
+```sh
+npm ci
+npm test
+npm run demo:license
+```
+
+`npm test` uses mock RPC responses and needs no Foundry installation. The demo
+compiles [FileLicense.sol](FileLicense.sol) with Solidity 0.8.30, starts its own
+loopback Anvil instance on a free port and deploys the contract there. Forge may
+download the compiler on the first run. The [local harness](../test/actionHarness.js)
+runs the assembled Action with disposable test wallets in place of Chipotle's key
+APIs. No Lit account, hosted store or funded wallet is needed.
+
+[demo.js](demo.js) asserts each result before printing it.
+
+```text
+1. The licensed signer opened the file.
+2. Both the pending request and a new request from the retired signer were denied.
+3. The replacement signer opened the same file with the original encrypted DEK.
+4. Revocation stopped further key releases.
+```
+
+## How the pieces fit
+
+1. **Publish.** [client.js](client.js) verifies the vault's signed public key
+   against the expected Action, PKP and challenge. It generates a random 32-byte
+   DEK and encrypts the file locally with AES-256-GCM. The public file contains
+   the 12-byte IV followed by the ciphertext and tag. Only the DEK goes into
+   the X-Wing envelope. Its authenticated context includes the encrypted file's
+   SHA-256 digest, chain ID, contract address and PKP.
+2. **Register.** The publisher calls `setSigner(fileId, signer)` with the SHA-256
+   digest of the canonical DEK envelope. This commits the license to that exact
+   package. The encrypted file and envelope can be public. Give readers the
+   expected file ID through an authenticated channel. Each assignment increments
+   a revision, including when the publisher restores a previously retired signer.
+3. **Request.** The reader signs the file ID, current revision, temporary X-Wing
+   response-key hash and expiry in a dedicated EIP-191 message. The client sets
+   a 60-second lifetime. The response private key stays with the reader.
+4. **Release.** [policy.js](policy.js) reads the license at a recent finalized
+   block and verifies the signer before requesting the PKP. It reuses the split
+   vault to open the DEK and seal it to the reader. It checks the license again
+   before returning that encrypted response. The reader checks the package and
+   file hashes and opens the file locally.
+
+## Scope and trust assumptions
+
+- [build.js](build.js) pins the RPC URL, chain ID, contract and PKP in a separate
+  Action with just `keygen` and `release`. Its source is public. Never put RPC
+  credentials in it. A real deployment would need a dedicated PKP group allowing
+  only that exact CID. Allowing the general-purpose vault to use the same keys
+  would create another release path.
+- The demo holds the private wrapped seed and independent split secret in memory
+  and supplies them on the custodian side. Keep them out of the reader's client.
+  Native custody, secret delivery and hosted grants are outside this example.
+- The RPC must support `finalized` and [EIP-1898](https://eips.ethereum.org/EIPS/eip-1898).
+  Each `eth_call` uses the checked block hash with `requireCanonical: true`. The
+  example trusts the RPC and allows a 20-minute block age, including finality
+  delay. It rejects a missing or stale head and a rollback between reads. A
+  lagging RPC can delay revocation. The two reads cannot make release atomic
+  with a chain update.
+- The publisher controls the registry. Its signer and revision are public. A
+  signed request can be retried until expiry while the license stays current.
+  It always targets the same signed response key. There is no durable replay
+  cache. Revoking a license cannot recall a DEK someone already saved.

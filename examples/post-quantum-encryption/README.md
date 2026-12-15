@@ -102,6 +102,15 @@ npm install
 npm test
 ```
 
+## Contract-gated file keys (local example)
+
+Run `npm run demo:license` with [Foundry](https://getfoundry.sh/) installed. The
+[licensed file example](licensed-file/README.md) deploys a small license registry
+to a disposable Anvil chain, encrypts one file and changes the reader's signer.
+The retired signer loses access to new key releases. The replacement opens the
+original file without a vault rewrap. This uses the local Lit Action harness and
+requires no API key. The default `pqVault.js` and its CID stay unchanged.
+
 ## Run live against Lit Chipotle + `lit-payments` (`/pq/v1/*`)
 
 > **Node version note:** Use **Node 24+ (OpenSSL 3.5+)** whenever running `--split` or `--fetch-secret` so your client negotiates `X25519MLKEM768` hybrid PQ TLS. (`scripts/_tls.js` verifies this and fails closed on classical-only clients unless `--allow-classical-tls` is explicitly passed for testing.)

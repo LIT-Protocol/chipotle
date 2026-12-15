@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+/// One active reader per encrypted file-key envelope. The publisher controls
+/// assignment, signer replacement and revocation (address(0)).
+contract FileLicense {
+    struct License {
+        address signer;
+        uint64 revision;
+    }
+
+    address public immutable publisher = msg.sender;
+    mapping(bytes32 fileId => License) public licenses;
+
+    event SignerChanged(bytes32 indexed fileId, address indexed signer, uint64 revision);
+
+    function setSigner(bytes32 fileId, address signer) external {
+        require(msg.sender == publisher, "publisher only");
+        License storage license = licenses[fileId];
+        license.signer = signer;
+        // Reinstating a signer must not revive their old authorizations.
+        license.revision++;
+        emit SignerChanged(fileId, signer, license.revision);
+    }
+}
