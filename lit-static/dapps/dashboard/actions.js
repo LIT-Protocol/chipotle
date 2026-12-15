@@ -2,7 +2,8 @@
  * IPFS Actions — table rendering, CRUD.
  */
 
-import { getEffectiveApiKey, isAuthenticated, getClient, getActionsStore, setActionsStore, setStat, updateStatCards, LIST_PAGE_SIZE } from './auth.js';
+import { getEffectiveApiKey, isAuthenticated, getClient, setActionsStore } from './auth.js';
+import { createAccountList } from './permission-lists.js';
 import { escapeHtml, showStatus, hideStatus, showActionProgress, closeActionProgress, openModal, closeModal, confirmDelete, formatError, logError, ICON_PENCIL, ICON_TRASH } from './ui-utils.js';
 
 // ----- Table rendering -----
@@ -44,30 +45,8 @@ export function renderActionsTable(items) {
   });
 }
 
-// ----- Load -----
-
-export async function loadActions() {
-  const apiKey = getEffectiveApiKey();
-  if (!isAuthenticated()) return;
-  hideStatus('actions-status');
-  const btn = document.getElementById('btn-load-actions');
-  if (btn) btn.disabled = true;
-  try {
-    const client = await getClient();
-    const items = await client.listActions({ apiKey, pageNumber: '0', pageSize: LIST_PAGE_SIZE });
-    setActionsStore(items);
-    renderActionsTable(items);
-    setStat('actions', items.length);
-    updateStatCards();
-    return items;
-  } catch (e) {
-    logError('loadActions', e);
-    showStatus('actions-status', 'Error: ' + formatError(e), 'error');
-    return [];
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
+export const { load: loadActions, getState: getActionsState } =
+  createAccountList('actions', 'listActions', setActionsStore, renderActionsTable);
 
 // ----- CRUD -----
 
@@ -102,8 +81,7 @@ function openAddActionModal() {
       showActionProgress('Adding action', `Adding action CID "${cid}".`);
       const client = await getClient();
       await client.addAction({ apiKey, actionIpfsCid: cid, name: name || '', description: desc || '' });
-      await loadActions();
-      showStatus('actions-status', 'Action added.', 'success');
+      if (await loadActions()) showStatus('actions-status', 'Action added.', 'success');
     } catch (e) {
       logError('addAction', e);
       showStatus('actions-status', 'Error: ' + formatError(e), 'error');
@@ -144,8 +122,7 @@ function openEditActionModal(item) {
       showActionProgress('Updating action', `Updating action metadata for CID "${cid}".`);
       const client = await getClient();
       await client.updateActionMetadata({ apiKey, hashedCid: cid, name, description: desc });
-      await loadActions();
-      showStatus('actions-status', 'Action updated.', 'success');
+      if (await loadActions()) showStatus('actions-status', 'Action updated.', 'success');
     } catch (e) {
       logError('updateAction', e);
       showStatus('actions-status', 'Error: ' + formatError(e), 'error');
@@ -168,8 +145,7 @@ async function confirmAndRemoveAction(item) {
     showActionProgress('Deleting action', `Deleting action CID "${cid}".`);
     const client = await getClient();
     await client.deleteAction({ apiKey, hashedCid: cid });
-    await loadActions();
-    showStatus('actions-status', 'Action deleted.', 'success');
+    if (await loadActions()) showStatus('actions-status', 'Action deleted.', 'success');
   } catch (e) {
     logError('removeAction', e);
     showStatus('actions-status', 'Error: ' + formatError(e), 'error');

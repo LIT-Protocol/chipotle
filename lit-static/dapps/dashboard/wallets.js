@@ -2,7 +2,8 @@
  * Wallets — table rendering, CRUD.
  */
 
-import { getEffectiveApiKey, isAuthenticated, getClient, getWalletsStore, setWalletsStore, setStat, updateStatCards, LIST_PAGE_SIZE } from './auth.js';
+import { getEffectiveApiKey, isAuthenticated, getClient, setWalletsStore } from './auth.js';
+import { createAccountList } from './permission-lists.js';
 import { escapeHtml, showStatus, hideStatus, showActionProgress, closeActionProgress, openModal, closeModal, copyToClipboard, formatError, logError } from './ui-utils.js';
 
 // ----- Table rendering -----
@@ -50,30 +51,8 @@ export function renderWalletsTable(items) {
   });
 }
 
-// ----- Load -----
-
-export async function loadWallets() {
-  const apiKey = getEffectiveApiKey();
-  if (!isAuthenticated()) return;
-  hideStatus('wallets-status');
-  const btn = document.getElementById('btn-load-wallets');
-  if (btn) btn.disabled = true;
-  try {
-    const client = await getClient();
-    const items = await client.listWallets({ apiKey, pageNumber: '0', pageSize: LIST_PAGE_SIZE });
-    setWalletsStore(items);
-    renderWalletsTable(items);
-    setStat('wallets', items.length);
-    updateStatCards();
-    return items;
-  } catch (e) {
-    logError('loadWallets', e);
-    showStatus('wallets-status', 'Error: ' + formatError(e), 'error');
-    return [];
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
+export const { load: loadWallets, getState: getWalletsState } =
+  createAccountList('wallets', 'listWallets', setWalletsStore, renderWalletsTable);
 
 // ----- CRUD -----
 
@@ -96,8 +75,7 @@ function openAddWalletModal() {
       showActionProgress('Creating wallet', 'Creating and registering a new wallet for this account.');
       const client = await getClient();
       const res = await client.createWallet({ apiKey });
-      await loadWallets();
-      showStatus('wallets-status', 'Wallet created: ' + (res.wallet_address || ''), 'success');
+      if (await loadWallets()) showStatus('wallets-status', 'Wallet created: ' + (res.wallet_address || ''), 'success');
     } catch (e) {
       logError('createWallet', e);
       showStatus('wallets-status', 'Error: ' + formatError(e), 'error');
@@ -154,8 +132,7 @@ function openDeleteWalletModal(address, description) {
       showActionProgress('Deleting wallet', 'Permanently removing this wallet from the account. This cannot be undone.');
       const client = await getClient();
       await client.deleteWallet({ apiKey, walletAddress: address });
-      await loadWallets();
-      showStatus('wallets-status', 'Wallet permanently deleted: ' + address, 'success');
+      if (await loadWallets()) showStatus('wallets-status', 'Wallet permanently deleted: ' + address, 'success');
     } catch (e) {
       logError('deleteWallet', e);
       showStatus('wallets-status', 'Error: ' + formatError(e), 'error');

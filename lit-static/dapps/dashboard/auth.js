@@ -540,6 +540,11 @@ export function updateStatCards() {
 
 // ----- Module-scoped state (replaces window._*) -----
 
+export function getListSession() {
+  return JSON.stringify([getEffectiveApiKey(), getMode(), getChainSecuredHash(),
+    getChainSecuredWallet(), getBaseUrl(), getChainSecuredRpcUrl()]);
+}
+
 let _groups = [];
 let _wallets = [];
 let _usageKeys = [];
