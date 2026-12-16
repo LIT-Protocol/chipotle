@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import test from "node:test";
-import { Interface, Wallet, ZeroAddress, toQuantity } from "ethers";
+import { Interface, Wallet, ZeroAddress, ZeroHash, toQuantity } from "ethers";
 import { canonical, generateChallenge, generateExternalSecret, pqEncrypt } from "../client/pqCrypto.js";
-import { buildLicensedAction } from "../licensed-file/build.js";
+import { buildLicensedAction, checkLicenseRpc } from "../licensed-file/build.js";
 import { encryptFile, fileIdFor, requestFileKey } from "../licensed-file/client.js";
 import { loadActionHarness } from "./actionHarness.js";
 
@@ -25,6 +25,20 @@ async function fixture() {
     block: { hash: "0x" + "01".repeat(32), number: "0x10", timestamp: toQuantity(Math.floor(Date.now() / 1000)) },
   };
   const calls = [];
+  async function fetchImpl(url, init) {
+    const { id, method, params } = JSON.parse(init.body);
+    calls.push({ url, method, params });
+    if (state.offline) throw new Error("private transport detail");
+    let result;
+    if (method === "eth_chainId") result = toQuantity(state.chainId);
+    if (method === "eth_getBlockByNumber") result = state.block;
+    if (method === "eth_call") {
+      const [fileId] = abi.decodeFunctionData("licenses", params[0].data);
+      result = state.invalidResult ? "0x" : abi.encodeFunctionResult("licenses",
+        fileId === state.id ? [state.signer, state.revision] : [ZeroAddress, 0]);
+    }
+    return Response.json({ jsonrpc: "2.0", id, result });
+  }
   const main = loadActionHarness({
     raw: buildLicensedAction(policy),
     actionWallet,
@@ -35,19 +49,7 @@ async function fixture() {
         return id === pkp.address.toLowerCase() ? pkp.privateKey : undefined;
       },
     },
-    async fetchImpl(url, init) {
-      const { id, method, params } = JSON.parse(init.body);
-      calls.push({ url, method, params });
-      let result;
-      if (method === "eth_chainId") result = toQuantity(state.chainId);
-      if (method === "eth_getBlockByNumber") result = state.block;
-      if (method === "eth_call") {
-        const [fileId] = abi.decodeFunctionData("licenses", params[0].data);
-        result = abi.encodeFunctionResult("licenses",
-          fileId === state.id ? [state.signer, state.revision] : [ZeroAddress, 0]);
-      }
-      return Response.json({ jsonrpc: "2.0", id, result });
-    },
+    fetchImpl,
   });
   const externalSecret = generateExternalSecret();
   const challenge = generateChallenge();
@@ -65,7 +67,8 @@ async function fixture() {
     wrappedSeed: vault.wrappedSeed, externalSecret, ciphertext: archive.ciphertext,
     ...request.params, ...overrides,
   });
-  return { state, issue, release, bytes, archive, policy, calls, vault };
+  const check = () => checkLicenseRpc(policy, fetchImpl);
+  return { state, issue, release, bytes, archive, policy, calls, vault, check };
 }
 
 test("signer changes and revocation leave the encrypted file and DEK intact", async () => {
@@ -195,17 +198,39 @@ test("expired authorization is rejected even with a valid signature", async (t) 
   assert.equal(state.reads, 0);
 });
 
-test("wrong network, unavailable finality or stale block fails before PKP access", async () => {
-  const { state, issue, release } = await fixture();
+test("only a separate, secret-free operator check distinguishes RPC faults from revocation", async () => {
+  const { state, issue, release, check, calls, policy } = await fixture();
   const request = await issue();
-  state.chainId = 1;
-  assert.deepEqual(await release(request), denied);
-  state.chainId = 31337;
-  state.block.timestamp = "0x1";
-  assert.deepEqual(await release(request), denied);
-  state.block = null;
+  const original = structuredClone(state.block);
+  for (const [fault, error] of [
+    [{ offline: true }, "rpc_unavailable"],
+    [{ chainId: 1 }, "wrong_network"],
+    [{ block: null }, "invalid_finalized_block"],
+    [{ block: { ...original, hash: "bad" } }, "invalid_finalized_block"],
+    [{ block: { ...original, timestamp: "0x1" } }, "stale_block"],
+    [{ block: { ...original, timestamp: "0xffffffff" } }, "stale_block"],
+    [{ invalidResult: true }, "invalid_license_result"],
+  ]) {
+    Object.assign(state, { offline: false, chainId: policy.chainId, block: original }, fault);
+    assert.deepEqual(await check(), { ok: false, error });
+    assert.deepEqual(await release(request, { debug: true }), denied);
+  }
+  state.invalidResult = false;
+  state.signer = ZeroAddress;
+  assert.deepEqual(await check(), { ok: true });
+  assert.deepEqual(calls.at(-1).params, [
+    { to: policy.contract.toLowerCase(), data: abi.encodeFunctionData("licenses", [ZeroHash]) },
+    { blockHash: state.block.hash, requireCanonical: true },
+  ]);
   assert.deepEqual(await release(request), denied);
   assert.equal(state.reads, 0);
+});
+
+test("an RPC fault during decryption discards the encrypted response", async () => {
+  const { state, issue, release } = await fixture();
+  state.onKeyRead = () => { state.offline = true; };
+  assert.deepEqual(await release(await issue()), denied);
+  assert.equal(state.reads, 1);
 });
 
 test("a regressing finalized head cancels the release", async () => {

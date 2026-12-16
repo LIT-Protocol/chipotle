@@ -63,6 +63,17 @@ APIs. No Lit account, hosted store or funded wallet is needed.
    the response key even on failure. Check the archive and sign a fresh
    request to retry. Call `request.discard()` on denial or cancellation.
 
+## Check the RPC without sending secrets
+
+The demo runs `await checkLicenseRpc(policy)` from [build.js](build.js) before
+key generation. It reads a dummy license with the same network, finality and
+contract checks as release. A healthy registry can have no signer. The local
+check reports `rpc_unavailable`, `wrong_network`, `invalid_finalized_block`,
+`stale_block` or `invalid_license_result`. It checks current connectivity and
+response format. It cannot prove the RPC is honest or explain a past failure.
+The Action still returns `access_denied` on failed releases. There is no
+caller-controlled debug mode.
+
 ## Scope and trust assumptions
 
 - [build.js](build.js) pins the RPC URL, chain ID, contract and PKP in a separate

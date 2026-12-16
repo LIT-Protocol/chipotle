@@ -1,47 +1,5 @@
 // The entry point for the separate Action assembled by build.js. FILE_POLICY,
 // vaultMain and the encoding/verification helpers are part of its pinned source.
-const LICENSE_ABI = ["function licenses(bytes32) view returns (address signer, uint64 revision)"];
-const MAX_FINALIZED_AGE = 20 * 60; // Example budget, including time to finality.
-
-async function rpc(method, params) {
-  const response = await fetch(FILE_POLICY.rpcUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    redirect: "error",
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) throw new Error("RPC unavailable");
-  const body = await response.json();
-  if (body.jsonrpc !== "2.0" || body.id !== 1 || body.error || body.result == null) {
-    throw new Error("No RPC result");
-  }
-  return body.result;
-}
-
-async function readLicense(fileId) {
-  const chainId = await rpc("eth_chainId", []);
-  if (chainId !== "0x" + FILE_POLICY.chainId.toString(16)) throw new Error("Wrong network");
-
-  const block = await rpc("eth_getBlockByNumber", ["finalized", false]);
-  const quantity = /^0x(?:0|[1-9a-f][0-9a-f]*)$/i;
-  if (!/^0x[0-9a-f]{64}$/i.test(block.hash) || !quantity.test(block.number) || !quantity.test(block.timestamp)) {
-    throw new Error("Invalid finalized block");
-  }
-
-  // EIP-1898 keeps the call on the exact block whose age we check.
-  const iface = new ethers.utils.Interface(LICENSE_ABI);
-  const data = iface.encodeFunctionData("licenses", [fileId]);
-  const result = await rpc("eth_call", [
-    { to: FILE_POLICY.contract, data },
-    { blockHash: block.hash, requireCanonical: true },
-  ]);
-  const age = Math.floor(Date.now() / 1000) - Number(block.timestamp);
-  if (age > MAX_FINALIZED_AGE || age < -CLOCK_SKEW_SECONDS) throw new Error("Stale block");
-  const [signer, revision] = iface.decodeFunctionResult("licenses", result);
-  return { signer, revision: revision.toString(), height: BigInt(block.number), hash: block.hash };
-}
-
 function isRequestCurrent(expiresAt) {
   const now = Math.floor(Date.now() / 1000);
   return Number.isSafeInteger(expiresAt) && now < expiresAt && expiresAt <= now + 60 + CLOCK_SKEW_SECONDS;
@@ -71,7 +29,8 @@ async function main(params) {
     // The publisher approved this envelope (including file hash and key ID)
     // by registering its digest. The reader signs for the current revision.
     const fileId = "0x" + (await sha256Hex(utf8(canonical(ciphertext))));
-    const before = await readLicense(fileId);
+    const before = await readLicense(FILE_POLICY, fileId, ethers.utils.Interface);
+    if (before.error) return denied;
     const message = canonical({
       domain: "lit-pq/release-file-key/v1",
       fileId,
@@ -91,7 +50,8 @@ async function main(params) {
     if (!result.ok) return denied;
 
     // Discard the sealed response if the policy changed during decryption.
-    const after = await readLicense(fileId);
+    const after = await readLicense(FILE_POLICY, fileId, ethers.utils.Interface);
+    if (after.error) return denied;
     if (after.height < before.height || (after.height === before.height && after.hash !== before.hash)) return denied;
     if (after.signer !== before.signer || after.revision !== before.revision || !isRequestCurrent(auth.expiresAt)) {
       return denied;

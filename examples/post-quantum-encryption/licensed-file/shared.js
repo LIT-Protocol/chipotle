@@ -19,3 +19,54 @@ export function validateFileEnvelope(c, version, algorithm) {
     atob(c.iv).length !== 12 || atob(c.ct).length !== 32 + 16 // DEK + GCM tag
   ) throw new Error("Invalid file envelope");
 }
+
+// Run the same read in the local operator check and on both sides of release.
+// The caller supplies the ethers v6 (local) or v5 (Action) Interface.
+export async function readLicense({ rpcUrl, chainId, contract }, fileId, Interface, fetchImpl = fetch) {
+  async function rpc(method, params) {
+    const response = await fetchImpl(rpcUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) throw new Error("RPC unavailable");
+    const body = await response.json();
+    if (body.jsonrpc !== "2.0" || body.id !== 1 || body.error || !("result" in body)) {
+      throw new Error("No RPC result");
+    }
+    return body.result;
+  }
+
+  const iface = new Interface(["function licenses(bytes32) view returns (address signer, uint64 revision)"]);
+  let block, result;
+  try {
+    if ((await rpc("eth_chainId", [])) !== "0x" + chainId.toString(16)) return { error: "wrong_network" };
+    block = await rpc("eth_getBlockByNumber", ["finalized", false]);
+    const quantity = (s) => typeof s === "string" && /^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(s);
+    if (
+      typeof block?.hash !== "string" || !/^0x[0-9a-f]{64}$/i.test(block.hash) ||
+      !quantity(block.number) || !quantity(block.timestamp)
+    ) return { error: "invalid_finalized_block" };
+
+    // EIP-1898 keeps the call on the exact block whose age we check.
+    result = await rpc("eth_call", [
+      { to: contract, data: iface.encodeFunctionData("licenses", [fileId]) },
+      { blockHash: block.hash, requireCanonical: true },
+    ]);
+  } catch {
+    return { error: "rpc_unavailable" };
+  }
+
+  // Allow 20 minutes including finality delay and 30 seconds of clock skew.
+  const age = Math.floor(Date.now() / 1000) - Number(block.timestamp);
+  if (age > 20 * 60 || age < -30) return { error: "stale_block" };
+  if (typeof result !== "string" || !/^0x[0-9a-f]{128}$/i.test(result)) return { error: "invalid_license_result" };
+  try {
+    const [signer, revision] = iface.decodeFunctionResult("licenses", result);
+    return { signer, revision: revision.toString(), height: BigInt(block.number), hash: block.hash };
+  } catch {
+    return { error: "invalid_license_result" };
+  }
+}

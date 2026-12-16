@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { ContractFactory, JsonRpcProvider, Wallet, ZeroAddress } from "ethers";
 import { generateChallenge, generateExternalSecret } from "../client/pqCrypto.js";
 import { loadActionHarness } from "../test/actionHarness.js";
-import { buildLicensedAction } from "./build.js";
+import { buildLicensedAction, checkLicenseRpc } from "./build.js";
 import { encryptFile, requestFileKey } from "./client.js";
 
 const artifactUrl = new URL("../data/forge/FileLicense.sol/FileLicense.json", import.meta.url);
@@ -33,6 +33,9 @@ async function demo(rpcUrl) {
     const policy = {
       rpcUrl, chainId: 31337, contract: await registry.getAddress(), pkpId: pkp.address,
     };
+    await provider.send("anvil_mine", ["0x2"]); // Finalize the registry deployment.
+    const health = await checkLicenseRpc(policy);
+    if (!health.ok) throw new Error(`License setup failed: ${health.error}`);
     const main = loadActionHarness({
       raw: buildLicensedAction(policy),
       pkps: new Map([[pkp.address.toLowerCase(), pkp.privateKey]]),
