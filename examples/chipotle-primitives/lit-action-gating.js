@@ -9,8 +9,11 @@ import { deny } from "./lit-action-core.js";
 import { rpc } from "./lit-action-rpc.js";
 import { ethCallContract, ERC20, ERC1155, SANCTIONS } from "./lit-action-onchain.js";
 
-// Chainalysis on-chain sanctions oracle (Ethereum mainnet). Hardcoded here so
-// the screened set is fixed by the action's CID, not by the caller.
+// Legacy Chainalysis on-chain sanctions oracle (Ethereum mainnet). Hardcoded
+// here so the screened set is fixed by the action's CID, not by the caller.
+// Note: Chainalysis stopped updating this contract in March 2026; prefer
+// gateSanctionsApi() or a maintained replacement oracle for post-March 2026
+// designations and removals.
 const CHAINALYSIS_SANCTIONS_ORACLE =
   "0x40C57923924B5c5c5455c48D93317139ADDaC8fb";
 
@@ -63,6 +66,60 @@ export async function gateSanctions({ address, screeningRpcUrl }) {
     { a: address },
   );
   if (sanctioned) deny(`address ${address} is on the sanctions list`);
+  return false;
+}
+
+/**
+ * Query a pinned HTTPS sanctions screening API and deny if the address is
+ * sanctioned or if the response is incomplete/unreadable (fails closed).
+ * `apiBaseUrl` must be hardcoded by the action (not taken from caller input).
+ */
+export async function gateSanctionsApi({
+  address,
+  apiBaseUrl = "https://eaglevirtual.com",
+  timeoutMs = 5000,
+}) {
+  let parsed;
+  try {
+    parsed = new URL(String(apiBaseUrl).trim());
+  } catch {
+    deny("sanctions apiBaseUrl must be a valid https:// URL");
+  }
+  if (parsed.protocol !== "https:") {
+    deny("sanctions apiBaseUrl must use https://");
+  }
+  if (parsed.username || parsed.password) {
+    deny("sanctions apiBaseUrl must not contain credentials");
+  }
+  const base = parsed.origin + parsed.pathname.replace(/\/+$/, "");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(
+      `${base}/v1/check/${encodeURIComponent(address)}?only=sanctions`,
+      {
+        method: "GET",
+        redirect: "error",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      },
+    );
+  } catch (e) {
+    deny(`sanctions API fetch failed: ${e.name || "error"}`);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!res.ok) deny(`sanctions API -> HTTP ${res.status}`);
+  const body = await res.json();
+  if (body?.sanctions?.complete !== true) deny("sanctions API returned incomplete data");
+  const status = body?.sanctions?.status;
+  if (status === "SANCTIONED") {
+    deny(`address ${address} is on the sanctions list`);
+  }
+  if (status !== "NONE" && status !== "UNSANCTIONED") {
+    deny("sanctions API returned unrecognized status");
+  }
   return false;
 }
 
