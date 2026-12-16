@@ -1,6 +1,7 @@
 import {
   DATA_ALG,
   PROTOCOL_VERSION,
+  WRAP_SOURCE,
   canonical,
   generateEphemeralKeypair,
   normalizeAddress,
@@ -22,7 +23,7 @@ export async function fileIdFor(ciphertext) {
 
 export async function encryptFile(bytes, bundle, verification, { chainId, contract }) {
   const vault = verifyKeyBinding(bundle, verification);
-  if (vault.mode !== "split") throw new Error("Expected a split vault");
+  if (vault.mode !== "split" || vault.wrapSource !== WRAP_SOURCE) throw new Error("Expected a split PKP vault");
   const dek = crypto.getRandomValues(new Uint8Array(32));
   try {
     const key = await crypto.subtle.importKey("raw", dek, "AES-GCM", false, ["encrypt"]);

@@ -2,21 +2,30 @@
 // imports so build.js can include the same functions in the Action source.
 export function validateFileEnvelope(c, version, algorithm) {
   const fields = ["v", "alg", "keyId", "context", "kemCt", "iv", "ct"];
-  const keys = c && typeof c === "object" ? Object.keys(c) : [];
+  const isObject = (x) => x && typeof x === "object" && Object.getPrototypeOf(x) === Object.prototype;
+  const keys = isObject(c) ? Object.keys(c) : [];
   if (keys.length !== fields.length || !fields.every((k) => keys.includes(k))) {
     throw new Error("Expected exactly seven file envelope fields");
   }
-  const isAddress = (s) => typeof s === "string" && /^0x[0-9a-f]{40}$/.test(s);
+  const isAddress = (s) => typeof s === "string" && /^0x[0-9a-f]{40}$/.test(s) && !/^0x0{40}$/.test(s);
+  function isBase64(s, length) {
+    if (typeof s !== "string" || s.length !== 4 * Math.ceil(length / 3)) return false;
+    try {
+      const raw = atob(s);
+      return raw.length === length && btoa(raw) === s;
+    } catch {
+      return false;
+    }
+  }
   if (
     c.v !== version || c.alg !== algorithm ||
     typeof c.keyId !== "string" || !/^[0-9a-f]{32}$/.test(c.keyId) ||
-    c.context?.domain !== "lit-pq/licensed-file/v1" ||
+    !isObject(c.context) || c.context.domain !== "lit-pq/licensed-file/v1" ||
     !Number.isSafeInteger(c.context.chainId) || c.context.chainId <= 0 ||
     !isAddress(c.context.contract) || !isAddress(c.context.pkpId) ||
     typeof c.context.fileHash !== "string" || !/^[0-9a-f]{64}$/.test(c.context.fileHash) ||
-    typeof c.kemCt !== "string" || typeof c.iv !== "string" || typeof c.ct !== "string" ||
-    atob(c.kemCt).length !== 1120 || // X-Wing encapsulation
-    atob(c.iv).length !== 12 || atob(c.ct).length !== 32 + 16 // DEK + GCM tag
+    !isBase64(c.kemCt, 1120) || // X-Wing encapsulation
+    !isBase64(c.iv, 12) || !isBase64(c.ct, 32 + 16) // DEK + GCM tag
   ) throw new Error("Invalid file envelope");
 }
 
@@ -62,7 +71,10 @@ export async function readLicense({ rpcUrl, chainId, contract }, fileId, Interfa
   // Allow 20 minutes including finality delay and 30 seconds of clock skew.
   const age = Math.floor(Date.now() / 1000) - Number(block.timestamp);
   if (age > 20 * 60 || age < -30) return { error: "stale_block" };
-  if (typeof result !== "string" || !/^0x[0-9a-f]{128}$/i.test(result)) return { error: "invalid_license_result" };
+  // Two ABI words. Reject nonzero padding rather than silently truncating it.
+  if (typeof result !== "string" || !/^0x0{24}[0-9a-f]{40}0{48}[0-9a-f]{16}$/i.test(result)) {
+    return { error: "invalid_license_result" };
+  }
   try {
     const [signer, revision] = iface.decodeFunctionResult("licenses", result);
     return { signer, revision: revision.toString(), height: BigInt(block.number), hash: block.hash };

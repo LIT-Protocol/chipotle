@@ -34,7 +34,7 @@ async function fixture() {
     if (method === "eth_getBlockByNumber") result = state.block;
     if (method === "eth_call") {
       const [fileId] = abi.decodeFunctionData("licenses", params[0].data);
-      result = state.invalidResult ? "0x" : abi.encodeFunctionResult("licenses",
+      result = state.invalidResult ?? abi.encodeFunctionResult("licenses",
         fileId === state.id ? [state.signer, state.revision] : [ZeroAddress, 0]);
     }
     return Response.json({ jsonrpc: "2.0", id, result });
@@ -119,6 +119,9 @@ test("client and Action hash exactly the same seven fields, including all contex
   for (const invalid of [
     { ...ciphertext, note: "display only" }, missing, { ...missing, note: iv },
     { ...ciphertext, keyId: null }, { ...ciphertext, kemCt: "AQ==" },
+    { ...ciphertext, iv: "!".repeat(iv.length) }, Object.assign([], ciphertext),
+    { ...ciphertext, context: Object.assign([], ciphertext.context) },
+    { ...ciphertext, context: { ...ciphertext.context, contract: ZeroAddress } },
   ]) {
     await assert.rejects(fileIdFor(invalid), /envelope/);
     assert.deepEqual(await release(request, { ciphertext: invalid }), denied);
@@ -154,6 +157,32 @@ test("only the registered DEK and signed response key are eligible", async () =>
   assert.equal((await release(request)).ok, true);
 });
 
+test("recovery needs the original split inputs and the licensed Action cannot rewrap", async () => {
+  const { issue, release, state, calls, vault, bytes } = await fixture();
+  const request = await issue();
+  const { wrappedSeed } = vault;
+  for (const override of [
+    { op: "rewrap" }, { op: "keygen", externalSecret: null },
+    { wrappedSeed: null }, { externalSecret: null },
+    { wrappedSeed: { ...wrappedSeed, mode: "pkp-only" } },
+    { wrappedSeed: { ...wrappedSeed, wrapSource: "unsupported/v1" } },
+  ]) assert.deepEqual(await release(request, override), denied);
+  assert.equal(calls.length, 0);
+  assert.equal(state.reads, 0);
+  assert.deepEqual(await release(request, { externalSecret: generateExternalSecret() }), denied);
+  const restored = await release(request, { wrappedSeed: structuredClone(wrappedSeed) });
+  assert.deepEqual(await request.open(restored.encryptedResponse), bytes);
+});
+
+test("advancing the revision with the same signer cancels older approvals", async () => {
+  const { issue, release, state } = await fixture();
+  const pending = await issue();
+  state.revision++;
+  assert.deepEqual(await release(pending), denied);
+  assert.equal(state.reads, 0);
+  assert.equal((await release(await issue())).ok, true);
+});
+
 test("check the archive against a trusted ID before signing and again before opening", async () => {
   const { issue, release, archive, bytes, calls } = await fixture();
   let prompts = 0;
@@ -187,6 +216,10 @@ test("only one local open can run, even concurrently, and discarded requests sta
   const reply = await release(abandoned);
   abandoned.discard();
   await assert.rejects(abandoned.open(reply.encryptedResponse), /already consumed/);
+  const wrongKey = await issue();
+  const correct = await release(wrongKey);
+  await assert.rejects(wrongKey.open(encryptedResponse), /sign a fresh request/);
+  await assert.rejects(wrongKey.open(correct.encryptedResponse), /already consumed/);
 });
 
 test("expired authorization is rejected even with a valid signature", async (t) => {
@@ -209,13 +242,14 @@ test("only a separate, secret-free operator check distinguishes RPC faults from 
     [{ block: { ...original, hash: "bad" } }, "invalid_finalized_block"],
     [{ block: { ...original, timestamp: "0x1" } }, "stale_block"],
     [{ block: { ...original, timestamp: "0xffffffff" } }, "stale_block"],
-    [{ invalidResult: true }, "invalid_license_result"],
+    [{ invalidResult: "0x" }, "invalid_license_result"],
+    [{ invalidResult: ZeroHash + "ff".repeat(32) }, "invalid_license_result"],
   ]) {
     Object.assign(state, { offline: false, chainId: policy.chainId, block: original }, fault);
     assert.deepEqual(await check(), { ok: false, error });
     assert.deepEqual(await release(request, { debug: true }), denied);
   }
-  state.invalidResult = false;
+  state.invalidResult = null;
   state.signer = ZeroAddress;
   assert.deepEqual(await check(), { ok: true });
   assert.deepEqual(calls.at(-1).params, [

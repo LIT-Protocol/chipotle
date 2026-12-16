@@ -22,7 +22,8 @@ async function main(params) {
     // Validate before the base vault can project away unrecognized fields.
     validateFileEnvelope(ciphertext, PROTOCOL_VERSION, DATA_ALG);
     const context = ciphertext.context;
-    if (wrappedSeed.mode !== "split" || ciphertext.keyId !== wrappedSeed.keyId) return denied;
+    if (wrappedSeed.mode !== "split" || wrappedSeed.wrapSource !== WRAP_SOURCE) return denied;
+    if (ciphertext.keyId !== wrappedSeed.keyId) return denied;
     if (context.chainId !== chainId || context.contract !== contract || context.pkpId !== pkpId) return denied;
     if (typeof responsePublicKey !== "string" || !isRequestCurrent(auth?.expiresAt)) return denied;
 
