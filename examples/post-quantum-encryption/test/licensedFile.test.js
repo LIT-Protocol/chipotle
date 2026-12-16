@@ -59,7 +59,8 @@ async function fixture() {
     expectedPkpId: pkp.address, expectedActionAddress: actionWallet.address, expectedChallenge: challenge,
   }, policy);
   state.id = archive.fileId;
-  const issue = (wallet = alice, fileId = archive.fileId) => requestFileKey(wallet, fileId, state.revision);
+  const issue = (wallet = alice, fileId = state.id, input = archive) =>
+    requestFileKey(wallet, fileId, state.revision, input);
   const release = (request, overrides = {}) => main({
     wrappedSeed: vault.wrappedSeed, externalSecret, ciphertext: archive.ciphertext,
     ...request.params, ...overrides,
@@ -75,7 +76,7 @@ test("signer changes and revocation leave the encrypted file and DEK intact", as
   const result = await release(first, { rpcUrl: "https://other.example/", contract: ZeroAddress });
   assert.equal(result.ok, true);
   assert.deepEqual(Object.keys(result).sort(), ["encryptedResponse", "ok"]);
-  assert.deepEqual(await first.open(archive, result.encryptedResponse), bytes);
+  assert.deepEqual(await first.open(result.encryptedResponse), bytes);
   assert.equal(calls.length, 6);
   assert(calls.every(({ url }) => url === policy.rpcUrl));
   for (const offset of [0, 3]) {
@@ -92,7 +93,7 @@ test("signer changes and revocation leave the encrypted file and DEK intact", as
   assert.deepEqual(await release(await issue()), denied);
   assert.equal(state.reads, 1);
   const next = await issue(bob);
-  assert.deepEqual(await next.open(archive, (await release(next)).encryptedResponse), bytes);
+  assert.deepEqual(await next.open((await release(next)).encryptedResponse), bytes);
 
   state.signer = ZeroAddress;
   state.revision++;
@@ -135,7 +136,9 @@ test("only the registered DEK and signed response key are eligible", async () =>
   const unregistered = await pqEncrypt(vault.publicKey, randomBytes(32), {
     keyId: ciphertext.keyId, context: ciphertext.context,
   });
-  const signedOther = await issue(undefined, await fileIdFor(unregistered));
+  const signedOther = await issue(undefined, await fileIdFor(unregistered), {
+    file: archive.file, ciphertext: unregistered,
+  });
   assert.deepEqual(await release(signedOther, { ciphertext: unregistered }), denied);
   assert.deepEqual(await release(request, { responsePublicKey: other.params.responsePublicKey }), denied);
   assert.deepEqual(await release(request, { auth: null }), denied);
@@ -145,10 +148,42 @@ test("only the registered DEK and signed response key are eligible", async () =>
   assert.deepEqual(await release(request, { returnMode: "sha256" }), denied);
   assert.equal(state.reads, 0);
 
-  const result = await release(request);
-  assert.equal(result.ok, true);
+  assert.equal((await release(request)).ok, true);
+});
+
+test("check the archive against a trusted ID before signing and again before opening", async () => {
+  const { issue, release, archive, bytes, calls } = await fixture();
+  let prompts = 0;
+  const wallet = { signMessage() { prompts++; } };
+  const wrong = structuredClone(archive);
+  wrong.file[0] ^= 1;
+  await assert.rejects(issue(wallet, archive.fileId, wrong), /does not match/);
+  await assert.rejects(issue(wallet, "0x" + "00".repeat(32)), /does not match/);
+  assert.equal(prompts, 0);
+  assert.equal(calls.length, 0);
+
+  const request = await issue();
+  const { encryptedResponse } = await release(request);
   archive.file[0] ^= 1;
-  await assert.rejects(request.open(archive, result.encryptedResponse), /does not match/);
+  await assert.rejects(request.open(encryptedResponse), /sign a fresh request/);
+  archive.file[0] ^= 1;
+  await assert.rejects(request.open(encryptedResponse), /already consumed/);
+  const fresh = await issue();
+  assert.deepEqual(await fresh.open((await release(fresh)).encryptedResponse), bytes);
+});
+
+test("only one local open can run, even concurrently, and discarded requests stay closed", async () => {
+  const { issue, release, bytes } = await fixture();
+  const request = await issue();
+  const { encryptedResponse } = await release(request);
+  const first = request.open(encryptedResponse);
+  await assert.rejects(request.open(encryptedResponse), /already consumed/);
+  assert.deepEqual(await first, bytes);
+  await assert.rejects(request.open(encryptedResponse), /already consumed/);
+  const abandoned = await issue();
+  const reply = await release(abandoned);
+  abandoned.discard();
+  await assert.rejects(abandoned.open(reply.encryptedResponse), /already consumed/);
 });
 
 test("expired authorization is rejected even with a valid signature", async (t) => {

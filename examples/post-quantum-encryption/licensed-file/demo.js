@@ -49,6 +49,7 @@ async function demo(rpcUrl) {
     }, policy);
 
     const { fileId, ciphertext } = archive;
+    const issue = (signer, revision) => requestFileKey(signer, fileId, revision, archive);
     const release = (request) => main({
       ...request.params, ciphertext, wrappedSeed: vault.wrappedSeed, externalSecret,
     });
@@ -59,10 +60,21 @@ async function demo(rpcUrl) {
       return (await registry.licenses(fileId, { blockTag: "finalized" })).revision;
     }
     async function read(signer, revision) {
-      const request = await requestFileKey(signer, fileId, revision);
-      const result = await release(request);
-      assert.equal(result.ok, true);
-      assert.deepEqual(await request.open(archive, result.encryptedResponse), data);
+      const request = await issue(signer, revision);
+      try {
+        const result = await release(request);
+        assert.equal(result.ok, true);
+        assert.deepEqual(await request.open(result.encryptedResponse), data);
+      } finally {
+        request.discard();
+      }
+    }
+    async function expectDenied(request) {
+      try {
+        assert.equal((await release(request)).error, "access_denied");
+      } finally {
+        request.discard();
+      }
     }
 
     const alice = Wallet.createRandom();
@@ -75,17 +87,17 @@ async function demo(rpcUrl) {
     const first = await assign(alice.address);
     await read(alice, first);
     console.log("1. The licensed signer opened the file.");
-    const pending = await requestFileKey(alice, fileId, first);
+    const pending = await issue(alice, first);
 
     const second = await assign(replacement.address);
-    assert.equal((await release(pending)).error, "access_denied");
-    assert.equal((await release(await requestFileKey(alice, fileId, second))).error, "access_denied");
+    await expectDenied(pending);
+    await expectDenied(await issue(alice, second));
     console.log("2. Both the pending request and a new request from the retired signer were denied.");
     await read(replacement, second);
     console.log("3. The replacement signer opened the same file with the original encrypted DEK.");
 
     const revoked = await assign(ZeroAddress);
-    assert.equal((await release(await requestFileKey(replacement, fileId, revoked))).error, "access_denied");
+    await expectDenied(await issue(replacement, revoked));
     console.log("4. Revocation stopped further key releases.");
   } finally {
     provider.destroy();

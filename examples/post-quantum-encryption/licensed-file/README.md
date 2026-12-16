@@ -50,14 +50,18 @@ APIs. No Lit account, hosted store or funded wallet is needed.
    envelope. The encrypted file and envelope can be public. Give readers the
    expected file ID through an authenticated channel. Each assignment increments
    a revision, including when the publisher restores a previously retired signer.
-3. **Request.** The reader signs the file ID, current revision, temporary X-Wing
-   response-key hash and expiry in a dedicated EIP-191 message. The client sets
-   a 60-second lifetime. The response private key stays with the reader.
+3. **Request.** Call `requestFileKey(wallet, trustedFileId, revision, archive)`
+   with the ID from the publisher. The client checks the envelope and file
+   against it before asking the wallet to sign. The EIP-191 message binds
+   the ID, revision, temporary X-Wing response-key hash and 60-second expiry.
+   Send only `request.params`. The response private key stays with the reader.
 4. **Release.** [policy.js](policy.js) reads the license at a recent finalized
    block and verifies the signer before requesting the PKP. It reuses the split
    vault to open the DEK and seal it to the reader. It checks the license again
-   before returning that encrypted response. The reader checks the package and
-   file hashes and opens the file locally.
+   before returning that encrypted response. `request.open(encryptedResponse)`
+   checks the same archive again and opens it locally. One attempt consumes
+   the response key even on failure. Check the archive and sign a fresh
+   request to retry. Call `request.discard()` on denial or cancellation.
 
 ## Scope and trust assumptions
 

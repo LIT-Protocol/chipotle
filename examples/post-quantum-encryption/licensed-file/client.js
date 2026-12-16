@@ -48,38 +48,66 @@ export async function encryptFile(bytes, bundle, verification, { chainId, contra
   }
 }
 
-// Only send params. The single-use response private key stays with the reader.
-export async function requestFileKey(wallet, fileId, revision) {
-  const { publicKeyB64, secretKey } = generateEphemeralKeypair();
-  const expiresAt = Math.floor(Date.now() / 1000) + 60;
-  const payload = {
-    domain: "lit-pq/release-file-key/v1",
-    fileId,
-    revision: revision.toString(),
-    responsePublicKeyHash: await sha256Hex(utf8(publicKeyB64)),
-    expiresAt,
-  };
-  const signature = await wallet.signMessage(canonical(payload));
-  return {
-    params: { op: "release", responsePublicKey: publicKeyB64, auth: { expiresAt, signature } },
-    async open({ file, ciphertext }, encryptedResponse) {
+async function checkArchive(archive, fileId) {
+  const { file, ciphertext } = archive ?? {};
+  const expectedHash = ciphertext?.context?.fileHash;
+  if (
+    !(file instanceof Uint8Array) || file.length < 12 + 16 ||
+    (await fileIdFor(ciphertext)) !== fileId || (await sha256Hex(file)) !== expectedHash
+  ) throw new Error("File or key envelope does not match the registered file ID");
+  return file;
+}
+
+// Get fileId from the publisher independently of the untrusted archive.
+// Only send params. Keep the archive and the single-use response key local.
+export async function requestFileKey(wallet, fileId, revision, archive) {
+  await checkArchive(archive, fileId);
+  let { publicKeyB64, secretKey } = generateEphemeralKeypair();
+  function discard() {
+    secretKey?.fill(0);
+    secretKey = null;
+  }
+
+  async function open(encryptedResponse) {
+    if (!secretKey) throw new Error("Response key already consumed. Sign a fresh request.");
+    const responseKey = secretKey;
+    secretKey = null; // Claim the one attempt before any await, even for concurrent calls.
+    try {
+      const file = await checkArchive(archive, fileId);
+      const { bytes } = await pqDecryptLocal(responseKey, encryptedResponse);
       try {
-        if ((await fileIdFor(ciphertext)) !== fileId || (await sha256Hex(file)) !== ciphertext.context.fileHash) {
-          throw new Error("File or key envelope does not match the registered file ID");
-        }
-        const { bytes } = await pqDecryptLocal(secretKey, encryptedResponse);
-        try {
-          if (bytes.length !== 32) throw new Error("Invalid DEK length");
-          const key = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["decrypt"]);
-          const iv = file.subarray(0, 12);
-          const plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, file.subarray(12));
-          return new Uint8Array(plaintext);
-        } finally {
-          bytes.fill(0);
-        }
+        if (bytes.length !== 32) throw new Error("Invalid DEK length");
+        const key = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["decrypt"]);
+        const iv = file.subarray(0, 12);
+        const plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, file.subarray(12));
+        return new Uint8Array(plaintext);
       } finally {
-        secretKey.fill(0);
+        bytes.fill(0);
       }
-    },
-  };
+    } catch (cause) {
+      throw new Error("Could not open file. Check the archive and sign a fresh request.", { cause });
+    } finally {
+      responseKey.fill(0);
+    }
+  }
+
+  try {
+    const expiresAt = Math.floor(Date.now() / 1000) + 60;
+    const payload = {
+      domain: "lit-pq/release-file-key/v1",
+      fileId,
+      revision: revision.toString(),
+      responsePublicKeyHash: await sha256Hex(utf8(publicKeyB64)),
+      expiresAt,
+    };
+    const signature = await wallet.signMessage(canonical(payload));
+    return {
+      params: { op: "release", responsePublicKey: publicKeyB64, auth: { expiresAt, signature } },
+      open,
+      discard,
+    };
+  } catch (error) {
+    discard();
+    throw error;
+  }
 }
