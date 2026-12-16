@@ -60,19 +60,13 @@ async function main(params) {
   if (params.op !== "release" || (params.returnMode != null && params.returnMode !== "pq")) return denied;
 
   try {
-    const { wrappedSeed, externalSecret, responsePublicKey, auth } = params;
-    const ciphertext = validateCiphertextShape(params.ciphertext);
+    const { wrappedSeed, externalSecret, responsePublicKey, auth, ciphertext } = params;
+    // Validate before the base vault can project away unrecognized fields.
+    validateFileEnvelope(ciphertext, PROTOCOL_VERSION, DATA_ALG);
     const context = ciphertext.context;
-    if (wrappedSeed.mode !== "split" || !ciphertext.keyId || ciphertext.keyId !== wrappedSeed.keyId) return denied;
-    if (
-      context?.domain !== "lit-pq/licensed-file/v1" ||
-      context.chainId !== chainId ||
-      context.contract !== contract ||
-      context.pkpId !== pkpId
-    ) return denied;
-    if (base64ToBytes(ciphertext.ct).length !== 32 + 16) return denied; // DEK + GCM tag
+    if (wrappedSeed.mode !== "split" || ciphertext.keyId !== wrappedSeed.keyId) return denied;
+    if (context.chainId !== chainId || context.contract !== contract || context.pkpId !== pkpId) return denied;
     if (typeof responsePublicKey !== "string" || !isRequestCurrent(auth?.expiresAt)) return denied;
-    requireLowerHex(context.fileHash, 32, "fileHash");
 
     // The publisher approved this envelope (including file hash and key ID)
     // by registering its digest. The reader signs for the current revision.

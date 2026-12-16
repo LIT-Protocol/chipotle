@@ -44,8 +44,10 @@ APIs. No Lit account, hosted store or funded wallet is needed.
    the X-Wing envelope. Its authenticated context includes the encrypted file's
    SHA-256 digest, chain ID, contract address and PKP.
 2. **Register.** The publisher calls `setSigner(fileId, signer)` with the SHA-256
-   digest of the canonical DEK envelope. This commits the license to that exact
-   package. The encrypted file and envelope can be public. Give readers the
+   digest of the canonical DEK envelope. The client and Action both require
+   exactly `v`, `alg`, `keyId`, `context`, `kemCt`, `iv` and `ct`. Key order
+   is irrelevant. Every context field counts. Keep display metadata outside the
+   envelope. The encrypted file and envelope can be public. Give readers the
    expected file ID through an authenticated channel. Each assignment increments
    a revision, including when the publisher restores a previously retired signer.
 3. **Request.** The reader signs the file ID, current revision, temporary X-Wing

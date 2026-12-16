@@ -24,12 +24,14 @@ export function buildLicensedAction({ rpcUrl, chainId, contract, pkpId }) {
   // A Windows checkout should produce the same licensed Action CID as Unix.
   const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const vault = read("../action/pqVault.js");
+  const shared = read("./shared.js").replace(/^export (?=(?:async )?function )/gm, "");
   const policy = read("./policy.js");
   const entry = "async function main(params) {";
   if (vault.split(entry).length !== 2) throw new Error("Unexpected pqVault entry point");
   return [
     vault.replace(entry, "async function vaultMain(params) {"),
     `const FILE_POLICY = Object.freeze(${JSON.stringify(config)});`,
+    shared,
     policy,
   ].join("\n");
 }

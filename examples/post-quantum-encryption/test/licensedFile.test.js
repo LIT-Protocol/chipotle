@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import test from "node:test";
 import { Interface, Wallet, ZeroAddress, toQuantity } from "ethers";
-import { generateChallenge, generateExternalSecret, pqEncrypt } from "../client/pqCrypto.js";
+import { canonical, generateChallenge, generateExternalSecret, pqEncrypt } from "../client/pqCrypto.js";
 import { buildLicensedAction } from "../licensed-file/build.js";
 import { encryptFile, fileIdFor, requestFileKey } from "../licensed-file/client.js";
 import { loadActionHarness } from "./actionHarness.js";
@@ -102,6 +102,29 @@ test("signer changes and revocation leave the encrypted file and DEK intact", as
   assert.deepEqual(await release(pending), denied);
   assert.equal((await release(await issue())).ok, true);
   assert.deepEqual(archive, original);
+});
+
+test("client and Action hash exactly the same seven fields, including all context", async () => {
+  const { issue, release, archive, calls, state } = await fixture();
+  const { ciphertext, fileId } = archive;
+  const request = await issue();
+  const reordered = Object.fromEntries(Object.entries(ciphertext).reverse());
+  assert.equal(fileId, "0x" + createHash("sha256").update(canonical(ciphertext)).digest("hex"));
+  assert.equal(await fileIdFor(reordered), fileId);
+  const { iv, ...missing } = ciphertext;
+  for (const invalid of [
+    { ...ciphertext, note: "display only" }, missing, { ...missing, note: iv },
+    { ...ciphertext, keyId: null }, { ...ciphertext, kemCt: "AQ==" },
+  ]) {
+    await assert.rejects(fileIdFor(invalid), /envelope/);
+    assert.deepEqual(await release(request, { ciphertext: invalid }), denied);
+  }
+  assert.equal(calls.length, 0);
+  const changed = { ...ciphertext, context: { ...ciphertext.context, note: "part of the ID" } };
+  assert.notEqual(await fileIdFor(changed), fileId);
+  assert.deepEqual(await release(request, { ciphertext: changed }), denied);
+  assert.equal(state.reads, 0);
+  assert.equal((await release(request, { ciphertext: reordered })).ok, true);
 });
 
 test("only the registered DEK and signed response key are eligible", async () => {

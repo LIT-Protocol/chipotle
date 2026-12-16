@@ -1,4 +1,6 @@
 import {
+  DATA_ALG,
+  PROTOCOL_VERSION,
   canonical,
   generateEphemeralKeypair,
   normalizeAddress,
@@ -7,12 +9,14 @@ import {
   sha256Hex,
   verifyKeyBinding,
 } from "../client/pqCrypto.js";
+import { validateFileEnvelope } from "./shared.js";
 
 const utf8 = (s) => new TextEncoder().encode(s);
 
 // The publisher registers this exact envelope, including its authenticated
 // context, with FileLicense. A reader gets the file ID from the publisher.
 export async function fileIdFor(ciphertext) {
+  validateFileEnvelope(ciphertext, PROTOCOL_VERSION, DATA_ALG);
   return "0x" + (await sha256Hex(utf8(canonical(ciphertext))));
 }
 
