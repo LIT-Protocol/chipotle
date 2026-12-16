@@ -20,10 +20,13 @@ const anvil = spawn("anvil", ["--host", "127.0.0.1", "--port", "0", "--slots-in-
 async function demo(rpcUrl) {
   const provider = new JsonRpcProvider(rpcUrl, undefined, { cacheTimeout: -1, pollingInterval: 100 });
   try {
-    const publisher = await provider.getSigner();
-    const factory = new ContractFactory(artifact.abi, artifact.bytecode.object, publisher);
-    const registry = await factory.deploy();
-    await registry.waitForDeployment();
+    const deployer = await provider.getSigner();
+    const publisher = await provider.getSigner(1);
+    const factory = new ContractFactory(artifact.abi, artifact.bytecode.object, deployer);
+    const deployed = await factory.deploy(await publisher.getAddress());
+    await deployed.waitForDeployment();
+    const registry = deployed.connect(publisher);
+    assert.equal(await registry.publisher(), await publisher.getAddress());
 
     const pkp = Wallet.createRandom();
     const actionWallet = Wallet.createRandom();
@@ -64,10 +67,9 @@ async function demo(rpcUrl) {
 
     const alice = Wallet.createRandom();
     const replacement = Wallet.createRandom();
-    // A reader cannot grant themselves the file. Only the publisher can assign it.
-    const outsider = await provider.getSigner(1);
+    // Even the deployer cannot assign a signer on the publisher's behalf.
     await assert.rejects(
-      registry.connect(outsider).setSigner.staticCall(fileId, await outsider.getAddress()),
+      registry.connect(deployer).setSigner.staticCall(fileId, await deployer.getAddress()),
       /publisher only/
     );
     const first = await assign(alice.address);

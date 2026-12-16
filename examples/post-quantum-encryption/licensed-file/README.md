@@ -12,10 +12,14 @@ From `examples/post-quantum-encryption/` with Node.js 24+ and
 ```sh
 npm ci
 npm test
+npm run test:license
 npm run demo:license
 ```
 
-`npm test` uses mock RPC responses and needs no Foundry installation. The demo
+`npm test` uses mock RPC responses and needs no Foundry installation.
+`npm run test:license` checks the contract with direct and factory deployments.
+Pass the intended nonzero publisher to the constructor and verify `publisher()`
+before registering any files. That address is permanent. The demo
 compiles [FileLicense.sol](FileLicense.sol) with Solidity 0.8.30, starts its own
 loopback Anvil instance on a free port and deploys the contract there. Forge may
 download the compiler on the first run. The [local harness](../test/actionHarness.js)
