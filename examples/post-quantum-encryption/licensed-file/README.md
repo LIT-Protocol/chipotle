@@ -74,23 +74,58 @@ response format. It cannot prove the RPC is honest or explain a past failure.
 The Action still returns `access_denied` on failed releases. There is no
 caller-controlled debug mode.
 
+## Custody and transport
+
+The demo passes `wrappedSeed` and the independent `externalSecret` to a local
+function in memory. Only public registry queries go to the RPC during release.
+The reader never needs either private input.
+
+For remote execution, require authenticated TLS 1.3 with a hybrid exchange
+such as [X25519MLKEM768](https://www.rfc-editor.org/rfc/rfc10024.html) on
+every connection carrying these secrets, including key generation, release
+and retries. Verify the actual connection before sending data and refuse
+classical or unknown negotiation. A separate probe cannot guarantee the next
+connection. Trust and verify every TLS termination point. Keep secrets out of
+request logs. The encrypted reply does nothing to protect the incoming request.
+
+A publisher could keep a random 32-byte factor per vault in a restricted key
+service. Release it only to the approved workload. Back it up separately from
+the encrypted seed record and rehearse restoring both with access to the
+original PKP. An outage stops new releases. Losing every usable copy of a
+required input can strand all files in that vault. This example implements
+neither a backup service nor remote secret delivery.
+
+## Changing the vault
+
+Changing a reader only updates the license. This Action accepts the split
+`dstack-k256-pkp/v1` wrapper and exposes no `rewrap`. Rotating the independent
+factor requires a separately authorized way to wrap the same seed while the
+old inputs still work. Never drop the factor or enable the general vault
+Action on the same PKP as a shortcut.
+
+Moving to a different PKP also affects the authenticated `context.pkpId`
+and file ID. Rewrapping the seed alone leaves the original envelope bound to
+the old PKP. A migration would need a verified mapping for existing files
+or a new envelope and license. Rebuilding the Action also changes its CID
+when any source byte changes. Review its permissions and signed key binding
+before switching. A key derived from the CID would itself change on upgrade.
+
 ## Scope and trust assumptions
 
 - [build.js](build.js) pins the RPC URL, chain ID, contract and PKP in a separate
   Action with just `keygen` and `release`. Its source is public. Never put RPC
   credentials in it. A real deployment would need a dedicated PKP group allowing
-  only that exact CID. Allowing the general-purpose vault to use the same keys
-  would create another release path.
-- The demo holds the private wrapped seed and independent split secret in memory
-  and supplies them on the custodian side. Keep them out of the reader's client.
-  Native custody, secret delivery and hosted grants are outside this example.
+  only that exact CID. Other admitted code could access the PKP. It would
+  still need the matching wrapped seed and independent factor.
 - The RPC must support `finalized` and [EIP-1898](https://eips.ethereum.org/EIPS/eip-1898).
   Each `eth_call` uses the checked block hash with `requireCanonical: true`. The
   example trusts the RPC and allows a 20-minute block age, including finality
   delay. It rejects a missing or stale head and a rollback between reads. A
   lagging RPC can delay revocation. The two reads cannot make release atomic
   with a chain update.
-- The publisher controls the registry. Its signer and revision are public. A
-  signed request can be retried until expiry while the license stays current.
+- The publisher controls the registry. The public signer uses conventional
+  EIP-191 wallet signatures. A signed request can be retried until expiry
+  while the license stays current.
   It always targets the same signed response key. There is no durable replay
-  cache. Revoking a license cannot recall a DEK someone already saved.
+  cache. Assigning the same signer again invalidates old-revision requests.
+  Revoking a license cannot recall a DEK someone already saved.

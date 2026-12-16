@@ -218,6 +218,13 @@ Lit Action harness. The replacement signer opens the original file without a
 rewrap. Revocation stops new releases once the trusted RPC reflects the
 finalized update. A recipient can keep a previously released key.
 
+The licensed Action exposes only `keygen` and `release`. It requires the
+original PKP, encrypted seed record and independent split secret. Those inputs
+stay local in this demo. A remote custodian would need protected backups and
+authenticated hybrid TLS on each connection carrying secrets. The migration
+operation below belongs to the general vault. The licensed file's authenticated
+context also binds the original PKP, so moving the seed alone is insufficient.
+
 ### 5. Zero-re-encryption migration (`rewrap`)
 
 Because the X-Wing seed is independent of the wrapping PKP — and `wrappedSeed` tags its root explicitly via `wrapSource` (`"dstack-k256-pkp/v1"`) — you can migrate `wrappedSeed` inside the TEE via CAS-guarded `PUT /pq/v1/keys/<id>` without touching a single byte of stored ciphertexts:
