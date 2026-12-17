@@ -24,7 +24,10 @@ async function main(params) {
     const context = ciphertext.context;
     if (wrappedSeed.mode !== "split" || wrappedSeed.wrapSource !== WRAP_SOURCE) return denied;
     if (ciphertext.keyId !== wrappedSeed.keyId) return denied;
-    if (context.chainId !== chainId || context.contract !== contract || context.pkpId !== pkpId) return denied;
+    if (context.chainId !== chainId || context.contract !== contract) return denied;
+    // Only legacy files pin the wallet. The base vault checks the wrapped
+    // seed against the configured PKP for both formats.
+    if ("pkpId" in context && context.pkpId !== pkpId) return denied;
     if (typeof responsePublicKey !== "string" || !isRequestCurrent(auth?.expiresAt)) return denied;
 
     // The publisher approved this envelope (including file hash and key ID)

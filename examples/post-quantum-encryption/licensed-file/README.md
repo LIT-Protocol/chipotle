@@ -42,7 +42,8 @@ APIs. No Lit account, hosted store or funded wallet is needed.
    DEK and encrypts the file locally with AES-256-GCM. The public file contains
    the 12-byte IV followed by the ciphertext and tag. Only the DEK goes into
    the X-Wing envelope. Its authenticated context includes the encrypted file's
-   SHA-256 digest, chain ID, contract address and PKP.
+   SHA-256 digest, chain ID, contract address and file format. The envelope's
+   authenticated `keyId` identifies the vault. Its wrapping PKP can change.
 2. **Register.** The publisher calls `setSigner(fileId, signer)` with the SHA-256
    digest of the canonical DEK envelope. The client and Action both require
    exactly `v`, `alg`, `keyId`, `context`, `kemCt`, `iv` and `ct`. Key order
@@ -103,12 +104,30 @@ factor requires a separately authorized way to wrap the same seed while the
 old inputs still work. Never drop the factor or enable the general vault
 Action on the same PKP as a shortcut.
 
-Moving to a different PKP also affects the authenticated `context.pkpId`
-and file ID. Rewrapping the seed alone leaves the original envelope bound to
-the old PKP. A migration would need a verified mapping for existing files
-or a new envelope and license. Rebuilding the Action also changes its CID
-when any source byte changes. Review its permissions and signed key binding
-before switching. A key derived from the CID would itself change on upgrade.
+The file format is identified by `context.domain`. The underlying vault and
+reader signature formats are unchanged.
+
+| File domain | Wallet binding | Effect of moving the same vault seed to another PKP |
+| --- | --- | --- |
+| `lit-pq/licensed-file/v1` | `context.pkpId` is required and must match the pinned PKP. | The new wallet cannot open the old envelope. Keep the original route or issue a new envelope and registration. |
+| `lit-pq/licensed-file/v2` | New files omit `context.pkpId`. The validator rejects it even when null. | The same public key and `keyId` let the file, envelope, ID and registration stay unchanged. |
+
+Never remove a field from an existing file. Its context is authenticated and
+contributes to the registered digest. Upgrade readers and the licensed Action
+before publishing v2 files. Changing the Action source changes its CID.
+
+The [local test](../test/licensedFile.test.js) uses disposable wallets and a
+separate base vault helper to simulate a move. The publisher still verifies
+the expected PKP in the signed key binding. Each licensed Action pins one PKP,
+and the private seed record must authenticate under that wallet and the
+independent factor. A matching `keyId` alone grants no access.
+
+This format change does not authorize a migration or retire the previous
+Action. Review the new CID and wallet permissions, verify the new binding
+and withdraw access to the old inputs separately. An unexpired reader
+request still targets the same response key after a move. To invalidate
+pending requests for a file, advance its license revision. Neither operation
+can recall previously copied keys.
 
 ## Scope and trust assumptions
 

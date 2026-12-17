@@ -17,13 +17,19 @@ export function validateFileEnvelope(c, version, algorithm) {
       return false;
     }
   }
+  // A v1 envelope always names the original PKP. A v2 envelope never does.
+  // Reject mixed forms instead of stripping fields before hashing or decrypting.
+  const { context } = c;
+  if (!isObject(context)) throw new Error("Invalid file envelope");
+  const validBinding = context.domain === "lit-pq/licensed-file/v1"
+    ? isAddress(context.pkpId)
+    : context.domain === "lit-pq/licensed-file/v2" && !("pkpId" in context);
   if (
     c.v !== version || c.alg !== algorithm ||
     typeof c.keyId !== "string" || !/^[0-9a-f]{32}$/.test(c.keyId) ||
-    !isObject(c.context) || c.context.domain !== "lit-pq/licensed-file/v1" ||
-    !Number.isSafeInteger(c.context.chainId) || c.context.chainId <= 0 ||
-    !isAddress(c.context.contract) || !isAddress(c.context.pkpId) ||
-    typeof c.context.fileHash !== "string" || !/^[0-9a-f]{64}$/.test(c.context.fileHash) ||
+    !validBinding || !Number.isSafeInteger(context.chainId) || context.chainId <= 0 ||
+    !isAddress(context.contract) ||
+    typeof context.fileHash !== "string" || !/^[0-9a-f]{64}$/.test(context.fileHash) ||
     !isBase64(c.kemCt, 1120) || // X-Wing encapsulation
     !isBase64(c.iv, 12) || !isBase64(c.ct, 32 + 16) // DEK + GCM tag
   ) throw new Error("Invalid file envelope");

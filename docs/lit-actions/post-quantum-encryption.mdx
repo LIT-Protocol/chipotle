@@ -219,11 +219,14 @@ rewrap. Revocation stops new releases once the trusted RPC reflects the
 finalized update. A recipient can keep a previously released key.
 
 The licensed Action exposes only `keygen` and `release`. It requires the
-original PKP, encrypted seed record and independent split secret. Those inputs
+configured PKP, matching encrypted seed record and independent split secret. Those inputs
 stay local in this demo. A remote custodian would need protected backups and
 authenticated hybrid TLS on each connection carrying secrets. The migration
-operation below belongs to the general vault. The licensed file's authenticated
-context also binds the original PKP, so moving the seed alone is insufficient.
+operation below belongs to the general vault. New licensed file envelopes
+(`lit-pq/licensed-file/v2`) bind the stable `keyId` and omit the wrapping PKP.
+An authorized rewrap of the same vault can preserve their file IDs and licenses.
+Existing v1 envelopes still require their original PKP. Changing wallets alone
+does not invalidate pending reader requests or revoke access to old inputs.
 
 ### 5. Zero-re-encryption migration (`rewrap`)
 

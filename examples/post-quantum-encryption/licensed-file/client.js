@@ -36,10 +36,10 @@ export async function encryptFile(bytes, bundle, verification, { chainId, contra
     const ciphertext = await pqEncrypt(vault.publicKey, dek, {
       keyId: vault.keyId,
       context: {
-        domain: "lit-pq/licensed-file/v1",
+        // keyId stays with the seed. The wallet protecting it can change.
+        domain: "lit-pq/licensed-file/v2",
         chainId,
         contract: normalizeAddress(contract),
-        pkpId: vault.pkpId,
         fileHash: await sha256Hex(file),
       },
     });

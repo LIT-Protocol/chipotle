@@ -68,8 +68,101 @@ async function fixture() {
     ...request.params, ...overrides,
   });
   const check = () => checkLicenseRpc(policy, fetchImpl);
-  return { state, issue, release, bytes, archive, policy, calls, vault, check };
+  return {
+    state, issue, release, bytes, archive, policy, calls, vault, check,
+    pkp, actionWallet, fetchImpl, externalSecret,
+  };
 }
+
+test("reject missing, mixed and unknown file domains before signing or reading the registry", async () => {
+  const { archive, calls, issue, release, pkp } = await fixture();
+  const noSign = { signMessage() { assert.fail("must reject invalid context before signing"); } };
+  const { ciphertext } = archive;
+  const { context } = ciphertext;
+  assert.equal(context.domain, "lit-pq/licensed-file/v2");
+  assert.equal("pkpId" in context, false);
+  const request = await issue();
+  for (const invalid of [
+    { ...context, domain: undefined },
+    { ...context, domain: "lit-pq/licensed-file/v3" },
+    { ...context, domain: "lit-pq/licensed-file/v1" },
+    { ...context, domain: "lit-pq/licensed-file/v1", pkpId: ZeroAddress },
+    { ...context, pkpId: pkp.address.toLowerCase() },
+    { ...context, pkpId: null },
+  ]) {
+    const bad = { ...ciphertext, context: invalid };
+    await assert.rejects(fileIdFor(bad), /Invalid file envelope/);
+    await assert.rejects(issue(noSign, archive.fileId, { ...archive, ciphertext: bad }), /Invalid file envelope/);
+    assert.deepEqual(await release(request, { ciphertext: bad }), denied);
+  }
+  request.discard();
+  assert.equal(calls.length, 0);
+});
+
+test("v1 retains its original digest and requires the original PKP", async () => {
+  const { state, issue, release, bytes, archive, vault, pkp, calls } = await fixture();
+  // Reproduce the old publisher's authenticated context without a legacy write mode.
+  const dek = randomBytes(32);
+  const iv = randomBytes(12);
+  const key = await crypto.subtle.importKey("raw", dek, "AES-GCM", false, ["encrypt"]);
+  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, bytes);
+  const file = new Uint8Array(Buffer.concat([iv, new Uint8Array(encrypted)]));
+  const context = {
+    ...archive.ciphertext.context, domain: "lit-pq/licensed-file/v1",
+    fileHash: createHash("sha256").update(file).digest("hex"), pkpId: pkp.address.toLowerCase(),
+  };
+  const ciphertext = await pqEncrypt(vault.publicKey, dek, { keyId: vault.keyId, context });
+  state.id = "0x" + createHash("sha256").update(canonical(ciphertext)).digest("hex");
+  const request = await issue(undefined, state.id, { file, ciphertext });
+  const wrong = { ...ciphertext, context: { ...context, pkpId: Wallet.createRandom().address.toLowerCase() } };
+  assert.deepEqual(await release(request, { ciphertext: wrong }), denied);
+  assert.equal(calls.length, 0);
+  const result = await release(request, { ciphertext });
+  assert.equal(result.ok, true);
+  assert.deepEqual(await request.open(result.encryptedResponse), bytes);
+});
+
+test("a separate PKP rewrap preserves the v2 archive and outstanding reader authorization", async () => {
+  const { pkp, policy, vault, state, fetchImpl, archive, issue, bytes, actionWallet, externalSecret } = await fixture();
+  const original = structuredClone(archive);
+  const pending = await issue();
+  const next = Wallet.createRandom();
+  const nextSecret = generateExternalSecret();
+  const wallets = new Map([
+    [pkp.address.toLowerCase(), pkp.privateKey],
+    [next.address.toLowerCase(), next.privateKey],
+  ]);
+  // Only the isolated test helper has both wallets. Neither licensed Action can rewrap.
+  const rewrap = loadActionHarness({ pkps: wallets, actionWallet: Wallet.createRandom() });
+  const moved = await rewrap({
+    op: "rewrap", pkpId: pkp.address, newPkpId: next.address, wrappedSeed: vault.wrappedSeed,
+    externalSecret, newExternalSecret: nextSecret,
+  });
+  assert.equal(moved.ok, true);
+  assert.equal(moved.keyId, vault.keyId);
+  assert.equal(moved.publicKey, vault.publicKey);
+  assert.equal(moved.wrappedSeed.pkpId, next.address.toLowerCase());
+  const successor = loadActionHarness({
+    raw: buildLicensedAction({ ...policy, pkpId: next.address }),
+    actionWallet: Wallet.createRandom(), pkps: new Map([[next.address.toLowerCase(), next.privateKey]]), fetchImpl,
+  });
+  const release = (overrides = {}) => successor({
+    ...pending.params, ciphertext: archive.ciphertext, wrappedSeed: moved.wrappedSeed,
+    externalSecret: nextSecret, ...overrides,
+  });
+  await assert.rejects(encryptFile(bytes, vault, {
+    expectedPkpId: next.address, expectedActionAddress: actionWallet.address,
+  }, policy), /pkpId mismatch/);
+  assert.deepEqual(await release({ wrappedSeed: vault.wrappedSeed, externalSecret }), denied);
+  assert.deepEqual(await release({ externalSecret }), denied);
+  assert.deepEqual(await release({ wrappedSeed: { ...moved.wrappedSeed, keyId: "00".repeat(16) } }), denied);
+  const result = await release();
+  assert.equal(result.ok, true);
+  assert.deepEqual(await pending.open(result.encryptedResponse), bytes);
+  assert.deepEqual(archive, original);
+  assert.equal(await fileIdFor(archive.ciphertext), state.id);
+  assert.equal(state.revision, 1);
+});
 
 test("signer changes and revocation leave the encrypted file and DEK intact", async () => {
   const { state, issue, release, bytes, archive, policy, calls } = await fixture();
