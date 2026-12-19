@@ -9,6 +9,7 @@ contract FileLicense {
         uint64 revision;
     }
 
+    /// A multisig can rotate its members while keeping this publisher address.
     address public immutable publisher;
     mapping(bytes32 fileId => License) public licenses;
 

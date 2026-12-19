@@ -206,27 +206,18 @@ On decrypt, the caller mints a 60-second single-use `fetch` grant (`POST /pq/v1/
 #### Example with a contract-gated file key
 
 The [licensed file example](https://github.com/LIT-Protocol/chipotle/tree/main/examples/post-quantum-encryption/licensed-file)
-encrypts a file locally and puts only its 32-byte data encryption key in the
-X-Wing envelope. The publisher registers the envelope digest in a Solidity
-contract. A separate Action checks the current signer and license revision at
-finalized state before requesting the PKP and again before returning an
-encrypted response.
+encrypts a file locally and seals only its 32-byte key with X-Wing. A separate
+Action includes the chain ID and registry address in its signed key binding.
+The publisher's client checks both before encrypting. On release, the Action
+checks the registered signer and revision at finalized state before
+requesting the PKP and again before returning the encrypted key. Replacing the
+reader leaves the file and key envelope unchanged.
 
-Run `npm run demo:license` from `examples/post-quantum-encryption/` after
-`npm ci` with Foundry installed. It uses a disposable Anvil chain and a local
-Lit Action harness. The replacement signer opens the original file without a
-rewrap. Revocation stops new releases once the trusted RPC reflects the
-finalized update. A recipient can keep a previously released key.
-
-The licensed Action exposes only `keygen` and `release`. It requires the
-configured PKP, matching encrypted seed record and independent split secret. Those inputs
-stay local in this demo. A remote custodian would need protected backups and
-authenticated hybrid TLS on each connection carrying secrets. The migration
-operation below belongs to the general vault. New licensed file envelopes
-(`lit-pq/licensed-file/v2`) bind the stable `keyId` and omit the wrapping PKP.
-An authorized rewrap of the same vault can preserve their file IDs and licenses.
-Existing v1 envelopes still require their original PKP. Changing wallets alone
-does not invalidate pending reader requests or revoke access to old inputs.
+From `examples/post-quantum-encryption/`, run `npm ci` and `npm run demo:license`
+with Foundry installed. The local demo also shows why a valid license still
+needs the independent split secret and how restoring that factor preserves
+revocation. The licensed Action exposes only `keygen` and `release`. The
+migration operation below belongs to the general vault.
 
 ### 5. Zero-re-encryption migration (`rewrap`)
 

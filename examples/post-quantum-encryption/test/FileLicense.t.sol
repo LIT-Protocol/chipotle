@@ -24,6 +24,14 @@ contract FileLicenseTest {
         require(signer == address(0) && revision == 2, "revocation failed");
     }
 
+    function testRepeatAssignmentAdvancesRevision(bytes32 fileId, address reader) external {
+        FileLicense registry = new FileLicense(address(this));
+        registry.setSigner(fileId, reader);
+        registry.setSigner(fileId, reader);
+        (address signer, uint64 revision) = registry.licenses(fileId);
+        require(signer == reader && revision == 2, "stale approval");
+    }
+
     function testFactoryDoesNotBecomePublisher() external {
         LicenseFactory factory = new LicenseFactory();
         FileLicense registry = factory.deploy(address(this));
