@@ -203,6 +203,22 @@ On decrypt, the caller mints a 60-second single-use `fetch` grant (`POST /pq/v1/
 5. Either **consume the plaintext strictly inside the TEE** or **re-encrypt the plaintext to `responsePublicKey`** using `X-Wing + AES-256-GCM` so plaintext never crosses the wire back to the client either.
 6. Zero every secret `Uint8Array` in `finally`.
 
+#### Example with a contract-gated file key
+
+The [licensed file example](https://github.com/LIT-Protocol/chipotle/tree/main/examples/post-quantum-encryption/licensed-file)
+encrypts a file locally and seals only its 32-byte key with X-Wing. A separate
+Action includes the chain ID and registry address in its signed key binding.
+The publisher's client checks both before encrypting. On release, the Action
+checks the registered signer and revision at finalized state before
+requesting the PKP and again before returning the encrypted key. Replacing the
+reader leaves the file and key envelope unchanged.
+
+From `examples/post-quantum-encryption/`, run `npm ci` and `npm run demo:license`
+with Foundry installed. The local demo also shows why a valid license still
+needs the independent split secret and how restoring that factor preserves
+revocation. The licensed Action exposes only `keygen` and `release`. The
+migration operation below belongs to the general vault.
+
 ### 5. Zero-re-encryption migration (`rewrap`)
 
 Because the X-Wing seed is independent of the wrapping PKP — and `wrappedSeed` tags its root explicitly via `wrapSource` (`"dstack-k256-pkp/v1"`) — you can migrate `wrappedSeed` inside the TEE via CAS-guarded `PUT /pq/v1/keys/<id>` without touching a single byte of stored ciphertexts:

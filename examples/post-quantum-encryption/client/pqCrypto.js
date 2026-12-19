@@ -47,6 +47,8 @@ export async function pqEncrypt(publicKeyB64, plaintext, { keyId = null, context
     };
   } finally {
     sharedSecret.fill(0);
+    // Wipe the private copy. An ArrayBuffer input still belongs to the caller.
+    if (plaintextBytes.buffer !== plaintext) plaintextBytes.fill(0);
   }
 }
 
@@ -55,6 +57,12 @@ export async function pqEncrypt(publicKeyB64, plaintext, { keyId = null, context
  * (used by the client to open the TEE's ephemeral encrypted decrypt response).
  */
 export async function pqDecryptLocal(secretKeyBytes, envelope) {
+  const bytes = await pqDecryptBytes(secretKeyBytes, envelope);
+  return { bytes, text: new TextDecoder().decode(bytes) };
+}
+
+// Opening binary keys must not create an immutable text copy of the secret.
+export async function pqDecryptBytes(secretKeyBytes, envelope) {
   if (!envelope || envelope.v !== PROTOCOL_VERSION || envelope.alg !== DATA_ALG) {
     throw new Error("Unsupported PQ ciphertext envelope");
   }
@@ -65,13 +73,9 @@ export async function pqDecryptLocal(secretKeyBytes, envelope) {
   try {
     const dek = await deriveDataKey(sharedSecret, kemCt, envelope.keyId || "");
     const aad = buildCiphertextAad(envelope.keyId || null, envelope.context ?? null);
-    const plainBytes = new Uint8Array(
+    return new Uint8Array(
       await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, dek, ct)
     );
-    return {
-      bytes: plainBytes,
-      text: new TextDecoder().decode(plainBytes),
-    };
   } finally {
     sharedSecret.fill(0);
   }
@@ -127,10 +131,9 @@ export function generateChallenge() {
 }
 
 /**
- * Verify that a public bundle / `keyBinding` returned by `keygen` or `rewrap` was
- * genuinely signed by BOTH the expected Lit Action CID identity AND the expected
- * Vault PKP (preventing cross-tenant substitution from another account running the
- * same public CID), and that every bundle field matches the signed payload.
+ * Verify the Lit Action's signature on the key binding from `keygen` or `rewrap`.
+ * The Action signs the PKP address in the payload. Check it against the expected
+ * vault PKP and compare the public bundle fields with the signed values.
  *
  * Returns the verified signed payload so callers encrypt strictly to
  * `verified.publicKey` and `verified.keyId`.
@@ -153,18 +156,21 @@ export function verifyKeyBinding(bundleOrBinding, {
     throw new Error("Missing keyBinding fields");
   }
 
-  const { payload, signature } = keyBinding;
+  // Use the exact signed values even if the caller refreshes its bundle in place.
+  const message = canonical(keyBinding.payload);
+  const payload = JSON.parse(message);
   if (payload.domain !== "lit-pq/key-binding/v1" || payload.v !== PROTOCOL_VERSION) {
     throw new Error("Unexpected keyBinding domain or version");
   }
-  if (expectedChallenge !== null && payload.challenge !== expectedChallenge) {
-    throw new Error("keyBinding challenge mismatch (possible replay)");
+  if (expectedChallenge !== null) {
+    const challenge = bytesToHex(parseHexBytes(expectedChallenge, 32, "challenge"));
+    if (payload.challenge !== challenge) throw new Error("keyBinding challenge mismatch (possible replay)");
   }
 
   const normAction = normalizeAddress(expectedActionAddress, "expectedActionAddress");
   const normPkp = normalizeAddress(expectedPkpId, "expectedPkpId");
 
-  const recovered = verifyMessage(canonical(payload), signature);
+  const recovered = verifyMessage(message, keyBinding.signature);
   if (recovered.toLowerCase() !== normAction) {
     throw new Error(`keyBinding signer mismatch: expected ${normAction}, got ${recovered}`);
   }
@@ -396,7 +402,8 @@ export function canonical(value) {
     return String(value);
   }
   if (Array.isArray(value)) {
-    return "[" + value.map(canonical).join(",") + "]";
+    // Visit holes as undefined so JSON transport cannot silently turn them into null.
+    return "[" + Array.from(value, canonical).join(",") + "]";
   }
   if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
     const entries = Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));

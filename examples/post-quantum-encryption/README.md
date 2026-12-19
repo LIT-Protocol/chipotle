@@ -102,6 +102,13 @@ npm install
 npm test
 ```
 
+## Contract-gated file keys
+
+With [Foundry](https://getfoundry.sh/) installed, run `npm run demo:license`.
+The [local example](licensed-file/README.md) uses Anvil to exercise reader
+replacement, loss and restoration of the split secret, and revocation on one
+encrypted file. It needs no Lit account and leaves the base Action and CID unchanged.
+
 ## Run live against Lit Chipotle + `lit-payments` (`/pq/v1/*`)
 
 > **Node version note:** Use **Node 24+ (OpenSSL 3.5+)** whenever running `--split` or `--fetch-secret` so your client negotiates `X25519MLKEM768` hybrid PQ TLS. (`scripts/_tls.js` verifies this and fails closed on classical-only clients unless `--allow-classical-tls` is explicitly passed for testing.)
