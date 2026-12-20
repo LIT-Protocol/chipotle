@@ -22,6 +22,8 @@ async function main(params) {
     }
     if (op !== "release" || (params.returnMode != null && params.returnMode !== "pq")) return denied;
     if (!isRequestCurrent(auth?.expiresAt) || typeof auth.signature !== "string") return denied;
+    // Reject malformed input before RPC. Verify the actual signer against finalized state below.
+    if (!/^0x(?:[0-9a-fA-F]{2}){64,65}$/.test(auth.signature)) return denied;
     if (!isBase64(responsePublicKey, ml_kem768_x25519.lengths.publicKey)) return denied;
 
     const wrappedSeed = validateWrappedSeedShape(params.wrappedSeed, pkpId);

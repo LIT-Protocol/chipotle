@@ -36,7 +36,10 @@ try {
 
   const pkp = Wallet.createRandom();
   const actionWallet = Wallet.createRandom();
-  const policy = { rpcUrl, chainId: 31337, contract: await registry.getAddress(), pkpId: pkp.address };
+  const policy = {
+    rpcUrl, chainId: 31337, contract: await registry.getAddress(), pkpId: pkp.address,
+    maxFinalizedAgeSeconds: 20 * 60, // Demo only. Choose a limit per deployment.
+  };
   assert.deepEqual(await checkLicenseRpc(policy), { ok: true });
   const main = loadActionHarness({
     raw: buildLicensedAction(policy), actionWallet,
@@ -58,9 +61,14 @@ try {
   const records = new Map([[fileId, { ciphertext: archive.ciphertext, wrappedSeed: vault.wrappedSeed }]]);
 
   async function assign(address) {
-    await (await registry.setSigner(fileId, address)).wait();
+    const receipt = await (await registry.setSigner(fileId, address)).wait();
     await finalize();
-    return (await registry.licenses(fileId, { blockTag: "finalized" })).revision;
+    // Wait for the intended assignment before starting the reader's 60-second clock.
+    const { signer, revision } = await registry.licenses(fileId, { blockTag: "finalized" });
+    assert.equal(signer, address);
+    const assignment = receipt.logs.find((log) => log.eventName === "SignerChanged");
+    assert.equal(revision, assignment.args.revision);
+    return revision;
   }
   const issue = (reader, revision) => requestFileKey(reader, fileId, revision, archive);
   async function read(request) {

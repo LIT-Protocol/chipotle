@@ -45,7 +45,7 @@ export async function releaseMessage(fileId, revision, publicKey, expiresAt) {
 }
 
 // One deadline covers the whole read, including the hash-pinned eth_call.
-export async function readLicense({ rpcUrl, chainId, contract }, fileId, Interface, fetchImpl = fetch) {
+export async function readLicense({ rpcUrl, chainId, contract, maxFinalizedAgeSeconds }, fileId, Interface, fetchImpl = fetch) {
   const signal = AbortSignal.timeout(10_000);
   async function rpc(method, params) {
     const response = await fetchImpl(rpcUrl, {
@@ -76,7 +76,7 @@ export async function readLicense({ rpcUrl, chainId, contract }, fileId, Interfa
     const timestamp = Number(block.timestamp);
     const fresh = () => {
       const age = Math.floor(Date.now() / 1000) - timestamp;
-      return age >= -30 && age <= 20 * 60;
+      return age >= -30 && age <= maxFinalizedAgeSeconds;
     };
     if (!fresh()) return { error: "stale_block" };
     const iface = new Interface(["function licenses(bytes32) view returns (address, uint64)"]);

@@ -3,17 +3,25 @@ import { Interface, ZeroAddress, ZeroHash } from "ethers";
 import { normalizeAddress } from "../client/pqCrypto.js";
 import { readLicense } from "./shared.js";
 
-function normalizePolicy({ rpcUrl, chainId, contract, pkpId }) {
+function normalizePolicy({ rpcUrl, publicRpcPath = "/", chainId, contract, pkpId, maxFinalizedAgeSeconds }) {
+  // Never include a rejected endpoint in an error or in the public Action.
+  if (typeof rpcUrl !== "string" || !URL.canParse(rpcUrl)) throw new Error("Invalid RPC URL");
   const url = new URL(rpcUrl);
   const local = url.protocol === "http:" && url.hostname === "127.0.0.1";
   if ((!local && url.protocol !== "https:") || url.username || url.password || /[?#]/.test(url.href)) {
     throw new Error("Use a public HTTPS RPC URL without credentials or a loopback test RPC");
   }
+  if (url.pathname !== publicRpcPath) {
+    throw new Error("The Action publishes the RPC URL. Set publicRpcPath only for a reviewed, keyless path.");
+  }
   if (!Number.isSafeInteger(chainId) || chainId <= 0) throw new Error("Invalid chain ID");
+  if (!Number.isSafeInteger(maxFinalizedAgeSeconds) || maxFinalizedAgeSeconds <= 0) {
+    throw new Error("Set maxFinalizedAgeSeconds to a positive integer for this chain");
+  }
   contract = normalizeAddress(contract, "contract");
   pkpId = normalizeAddress(pkpId, "pkpId");
   if (contract === ZeroAddress || pkpId === ZeroAddress) throw new Error("Expected nonzero contract and PKP addresses");
-  return { rpcUrl: url.href, chainId, contract, pkpId };
+  return { rpcUrl: url.href, chainId, contract, pkpId, maxFinalizedAgeSeconds };
 }
 
 // Check the pinned endpoint with a dummy ID and no vault inputs.

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import test from "node:test";
-import { Interface, Wallet, ZeroAddress, ZeroHash, getBytes, hexlify, toQuantity } from "ethers";
+import { Interface, Signature, Wallet, ZeroAddress, ZeroHash, getBytes, hexlify, toQuantity } from "ethers";
 import {
   canonical, generateChallenge, generateEphemeralKeypair, generateExternalSecret, pqDecryptBytes, pqEncrypt,
 } from "../client/pqCrypto.js";
@@ -15,9 +15,12 @@ const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const denied = { ok: false, error: "access_denied" };
 const noPrompt = { signMessage() { assert.fail("must reject before signing"); } };
 
-async function fixture(keygenOverrides = {}) {
+async function fixture(keygenOverrides = {}, policyOverrides = {}) {
   const pkp = wallet(), actionWallet = wallet(), alice = wallet();
-  const policy = { chainId: 31337, rpcUrl: "https://rpc.example/", contract: wallet().address, pkpId: pkp.address };
+  const policy = {
+    chainId: 31337, rpcUrl: "https://rpc.example/", contract: wallet().address, pkpId: pkp.address,
+    maxFinalizedAgeSeconds: 90, ...policyOverrides,
+  };
   const calls = [];
   const state = {
     signer: alice.address, revision: 1, chainId: policy.chainId, reads: 0,
@@ -76,11 +79,35 @@ async function fixture(keygenOverrides = {}) {
     issue, release, deny, open, main, start, check: () => checkLicenseRpc(policy, fetchImpl) };
 }
 
+test("preflight and build require a reviewed RPC path and an explicit finality budget", async () => {
+  const path = "/net/main";
+  const route = { rpcUrl: "https://rpc.example" + path, publicRpcPath: path };
+  const { policy, calls, check, open, issue } = await fixture({}, route);
+  assert.deepEqual(await check(), { ok: true });
+  await open(await issue());
+  assert(calls.every((call) => call.url === route.rpcUrl));
+
+  const token = "a".repeat(32);
+  async function reject(change, reason) {
+    const config = { ...policy, ...change };
+    const safeError = (e) => reason.test(e.message) && !e.message.includes(token) && !e.input;
+    assert.throws(() => buildLicensedAction(config), safeError);
+    await assert.rejects(checkLicenseRpc(config, assert.fail), safeError);
+  }
+  for (const rpcUrl of ["http://rpc.example", "https://a:b@example.org", "https://rpc.example/?key", "https://rpc.example/#"]) {
+    await reject({ rpcUrl }, /HTTPS/);
+  }
+  await reject({ rpcUrl: "invalid " + token }, /Invalid RPC URL/);
+  await reject({ rpcUrl: "https://rpc.example/v2/" + token, publicRpcPath: undefined }, /publicRpcPath/);
+  await reject({ rpcUrl: route.rpcUrl + "/" + token }, /publicRpcPath/);
+  await reject({ publicRpcPath: undefined }, /publicRpcPath/);
+  for (const maxFinalizedAgeSeconds of [undefined, null, 0, -1, 1.5, "90", Infinity, 2 ** 53]) {
+    await reject({ maxFinalizedAgeSeconds }, /maxFinalizedAgeSeconds/);
+  }
+});
+
 test("only a fresh binding and a valid pinned policy can publish a file", async () => {
   const { bytes, vault, verification, policy, main, state, externalSecret } = await fixture();
-  for (const rpcUrl of ["http://rpc.example", "https://a:b@example.org", "https://rpc.example/?key", "https://rpc.example/#"]) {
-    assert.throws(() => buildLicensedAction({ ...policy, rpcUrl }), /HTTPS/);
-  }
   for (const change of [{ chainId: 0 }, { chainId: 1.5 }, { contract: ZeroAddress }, { pkpId: ZeroAddress }]) {
     assert.throws(() => buildLicensedAction({ ...policy, ...change }));
     await assert.rejects(encryptFile(bytes, vault, verification, { ...policy, ...change }));
@@ -280,6 +307,27 @@ test("rotating just the factor requires a refreshed backup and still respects re
   await deny(await issue(), restored, restarted);
 });
 
+test("a fresh vault after suspected exposure needs its own factor and file registration", async () => {
+  const { main, policy, verification, bytes, vault, state, alice, deny, open } = await fixture();
+  const challenge = generateChallenge(), externalSecret = generateExternalSecret();
+  const fresh = await main({ op: "keygen", challenge, externalSecret });
+  assert.notEqual(fresh.publicKey, vault.publicKey);
+  assert.notEqual(fresh.keyId, vault.keyId);
+  const archive = await encryptFile(bytes, fresh, { ...verification, expectedChallenge: challenge }, policy);
+  const sign = () => requestFileKey(alice, archive.fileId, 1, archive);
+  async function refuse(record) {
+    const request = await sign();
+    await deny(request, record);
+    request.discard();
+  }
+  const inputs = { ciphertext: archive.ciphertext, wrappedSeed: fresh.wrappedSeed, externalSecret };
+  await refuse(inputs); // Only the previous file is registered.
+  state.id = archive.fileId;
+  await refuse({ ciphertext: archive.ciphertext }); // Old pair.
+  await refuse({ ciphertext: archive.ciphertext, wrappedSeed: fresh.wrappedSeed }); // Old factor.
+  await open(await sign(), inputs);
+});
+
 test("fileId is a routing hint and the Action always verifies the selected envelope", async () => {
   const { issue, deny, open, archive, calls } = await fixture();
   const request = await issue();
@@ -289,6 +337,18 @@ test("fileId is a routing hint and the Action always verifies the selected envel
   // Older readers send a signed request without a separate lookup field.
   delete request.params.fileId;
   await open(request);
+});
+
+test("reject malformed signatures before RPC and verify compact wallet signatures", async () => {
+  const { calls, issue, deny, open } = await fixture();
+  const request = await issue();
+  const { auth } = request.params;
+  for (const signature of ["bad", auth.signature.slice(0, -1), "0x" + "gg".repeat(65)]) {
+    await deny(request, { auth: { ...auth, signature } });
+  }
+  assert.equal(calls.length, 0);
+  const signature = Signature.from(auth.signature).compactSerialized;
+  await open(request, { auth: { ...auth, signature } });
 });
 
 test("both reads use the pinned RPC, registry and canonical finalized hash", async () => {
@@ -306,6 +366,44 @@ test("both reads use the pinned RPC, registry and canonical finalized hash", asy
       { blockHash: state.block.hash, requireCanonical: true },
     ]);
   }
+});
+
+test("both reads and preflight enforce the pinned age, including time spent on eth_call", async (t) => {
+  const now = Math.floor(Date.now() / 1000);
+  let clock = now;
+  t.mock.method(Date, "now", () => clock * 1000);
+  for (const limit of [90, 1800]) {
+    clock = now;
+    const { state, issue, open, deny, check } = await fixture({}, { maxFinalizedAgeSeconds: limit });
+    state.block.timestamp = toQuantity(now - limit);
+    assert.deepEqual(await check(), { ok: true });
+    await open(await issue());
+    const request = await issue();
+    clock++;
+    assert.deepEqual(await check(), { ok: false, error: "stale_block" });
+    await deny(request, { maxFinalizedAgeSeconds: limit + 1 });
+    clock = now;
+    state.onCall = () => clock++;
+    await deny(request);
+    assert.equal(state.reads, 1); // Only the initial successful release read the PKP.
+    clock = now;
+    state.onCall = undefined;
+    state.onKeyRead = () => { state.onCall = () => clock++; };
+    await deny(request);
+    assert.equal(state.reads, 2);
+  }
+});
+
+test("a reader signing the latest revision must wait for finality even with the same signer", async () => {
+  const { state, alice, archive, deny, open } = await fixture();
+  const latest = 2;
+  const sign = (revision) => requestFileKey(alice, archive.fileId, revision, archive);
+  const early = await sign(latest);
+  await deny(early); // The Action still sees finalized revision 1.
+  assert.equal(state.reads, 0);
+  early.discard();
+  state.revision = latest;
+  await open(await sign(state.revision));
 });
 
 test("replacement, revocation and reinstatement invalidate old approvals without changing the archive", async () => {

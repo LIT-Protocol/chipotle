@@ -5,7 +5,7 @@ with zero changes to Chipotle's TEE runtime. A Lit Action imports post-quantum
 hybrid encryption (`X-Wing` — an IETF draft combining `X25519` with NIST FIPS 203
 `ML-KEM-768`) from jsDelivr, generates a truly random PQ keypair inside the TEE,
 wraps its 32-byte seed with a unified two-tier envelope (PKP-wrapped by default,
-plus an optional independent non-EC secret for zero-gap HNDL), POSTs
+plus an optional independent non-EC secret for additional protection), POSTs
 `wrappedSeed` directly from the TEE to Lit's private key-envelope store on
 `lit-payments` (`/pq/v1/*`), encrypts 100% client-side, and re-seals decrypt
 responses to an ephemeral PQ key.**
@@ -38,7 +38,7 @@ under Railway's versioned pure-symmetric `PQ_STORE_ENCRYPTION_KEY`).
 | Mode | Wrapping key inside TEE | Where `wrappedSeed` (~380 B) lives | Exact HNDL posture |
 | --- | --- | --- | --- |
 | **`pkp-only`** *(default)* | `HKDF-SHA256(pkpKey)` | Lit's `lit-payments` `/pq/v1/*` Postgres on Railway (double-encrypted at rest under versioned pure-symmetric `PQ_STORE_ENCRYPTION_KEY`; gated by CID-pinned `ALLOWED_STORE_ORIGINS`, mandatory single-use tenant grant, CID signature, and optional non-EC `--fetch-secret`). Or your own private DB if `PQ_STORE_URL` is unset. | Protects harvested public ciphertexts offline, **provided** that before Q-Day: (1) `wrappedSeed` was never captured earlier, and (2) EC-only fetch is retired (`PQ_STORE_DISABLE_EC_FETCH` or `--fetch-secret` / PQ action creds) and keys are re-wrapped onto a non-EC root. |
-| **`split`** *(`--split`, paranoid / zero-gap)* | `HKDF-SHA256(pkpKey \|\| externalSecret)` | Same (or even if `wrappedSeed` itself leaks publicly) | **Unconditional zero-gap HNDL** *(requires a hybrid PQ TLS client — Node 24+ / OpenSSL 3.5+ negotiating `X25519MLKEM768` — enforced automatically by `scripts/_tls.js`)*: `externalSecret` is 256 bits of pure symmetric entropy that never touches elliptic curves or Railway. |
+| **`split`** *(`--split`)* | `HKDF-SHA256(pkpKey \|\| externalSecret)` | Same | An independent random 32-byte factor protects a captured `wrappedSeed` while the factor stays secret. Keep it separate from the store and protect it in transit with hybrid TLS. See `scripts/_tls.js`. |
 
 Both modes run in the **same action** and bind `mode`, `wrapSource`, `pkpId`,
 `keyId`, `pkpMac`, and optional `authorizedDecryptor` into AES-256-GCM AAD — so
@@ -108,6 +108,8 @@ With [Foundry](https://getfoundry.sh/) installed, run `npm run demo:license`.
 The [local example](licensed-file/README.md) uses Anvil to exercise reader
 replacement, loss and restoration of the split secret, and revocation on one
 encrypted file. It needs no Lit account and leaves the base Action and CID unchanged.
+The licensed Action pins a public, keyless RPC and a deployment-specific
+finality limit. Readers sign the revision at `finalized`.
 
 ## Run live against Lit Chipotle + `lit-payments` (`/pq/v1/*`)
 
@@ -135,11 +137,15 @@ npm run decrypt
 
 ```bash
 npm run keygen -- --split --fetch-secret --gated --lock
-npm run encrypt -- "Zero-gap HNDL secret with external 256-bit pepper"
+npm run encrypt -- "Example with an independent 32-byte factor"
 npm run decrypt
 ```
 
 ### Zero-re-encryption migration (`rewrap`) & key erasure (`delete`)
+
+Use rewrap for planned migration. If a factor may have leaked, start a fresh
+vault with a new independent factor for future files. Rewrapping the same seed
+cannot protect a previously captured copy of the old wrap and factor.
 
 ```bash
 npm run rewrap -- --split --rotate-pkp
