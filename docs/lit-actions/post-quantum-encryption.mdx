@@ -48,7 +48,7 @@ Inside the **exact same action**, you choose between two security tiers (plus an
 | Mode | Wrapping key inside the TEE | Where `wrappedSeed` lives | Exact HNDL guarantee & conditions |
 | --- | --- | --- | --- |
 | **Mode 1: `pkp-only`** *(default)* | `HKDF-SHA256(pkpKey)` (`wrapSource: "dstack-k256-pkp/v1"`) | Lit's `/pq/v1/*` store on `lit-payments` (encrypted a **second time** at rest under Railway's versioned pure-symmetric `PQ_STORE_ENCRYPTION_KEY`, gated by a CID-pinned store origin + mandatory single-use tenant grant + CID signature) — or your own private DB. | **Offline public ciphertext protection, conditional on pre-Q-Day migration:** Because the X-Wing seed is random, breaking Lit's EC root offline yields nothing from harvested public ciphertexts alone. However, today the live `/pq/v1/keys/<id>/fetch` gate relies on EC-derived credentials (CID key + Chipotle API keys). Hosted `pkp-only` therefore holds against a live Q-Day adversary **provided** that before a CRQC exists: (1) `wrappedSeed` was never exfiltrated earlier, and (2) EC-only fetch is retired (`PQ_STORE_DISABLE_EC_FETCH=true` or non-EC `fetchSecret` / PQ action credential) and keys are re-wrapped onto a non-EC root. |
-| **Mode 2: `split`** *(optional hardened)* | `HKDF-SHA256(pkpKey \|\| externalSecret)` | Same — or **even if `wrappedSeed` itself leaks publicly** | **Unconditional zero-gap HNDL** *(subject to hybrid PQ TLS when transmitting `externalSecret` to the TEE)*: `externalSecret` is 256 bits of independent non-EC entropy (HSM/KMS secret, Argon2id passphrase, WebAuthn PRF output, or Shamir share). Even a simultaneous Railway compromise + Q-Day break of every EC key in Lit/dstack cannot unwrap the seed without `externalSecret`. |
+| **Mode 2: `split`** *(optional hardened)* | `HKDF-SHA256(pkpKey \|\| externalSecret)` | Same | An independent random 32-byte `externalSecret` protects a captured `wrappedSeed` while the factor stays secret. Keep it separate from the store and use authenticated hybrid TLS when sending it to the TEE. |
 
 Both modes bind `v`, `alg`, `mode`, `wrapSource`, `pkpId`, `keyId`, `authorizedDecryptor`, and `pkpMac` (a PKP-derived HMAC verifying on-chain PKP group possession) into AES-256-GCM **AAD (Additional Authenticated Data)**. A `split` key can never be downgraded to `pkp-only`, and `authorizedDecryptor` cannot be stripped without failing decryption.
 
@@ -203,7 +203,33 @@ On decrypt, the caller mints a 60-second single-use `fetch` grant (`POST /pq/v1/
 5. Either **consume the plaintext strictly inside the TEE** or **re-encrypt the plaintext to `responsePublicKey`** using `X-Wing + AES-256-GCM` so plaintext never crosses the wire back to the client either.
 6. Zero every secret `Uint8Array` in `finally`.
 
+#### Example with a contract-gated file key
+
+The [licensed file example](https://github.com/LIT-Protocol/chipotle/tree/main/examples/post-quantum-encryption/licensed-file)
+encrypts a file locally and seals only its 32-byte key with X-Wing. A separate
+Action includes the chain ID and registry address in its signed key binding.
+The publisher's client checks both before encrypting. On release, the Action
+checks the registered signer and revision at finalized state before
+requesting the PKP and again before returning the encrypted key. Replacing the
+reader leaves the file and key envelope unchanged.
+
+Pin a public, keyless RPC URL and choose `maxFinalizedAgeSeconds` for the chain.
+A non-root URL requires a matching, independently reviewed `publicRpcPath`.
+Wait for both the assigned signer and revision at `finalized` before signing
+the 60-second request. A transaction receipt alone can precede finality.
+
+From `examples/post-quantum-encryption/`, run `npm ci` and `npm run demo:license`
+with Foundry installed. The local demo also shows why a valid license still
+needs the independent split secret and how restoring that factor preserves
+revocation. The licensed Action exposes only `keygen` and `release`. The
+migration operation below belongs to the general vault.
+
 ### 5. Zero-re-encryption migration (`rewrap`)
+
+Use rewrap for planned migration. If the factor may have leaked, generate a
+fresh vault with a new independent factor for future files. Rewrapping the
+same seed cannot protect previously captured copies of the old wrap and factor.
+Assess the historical files separately.
 
 Because the X-Wing seed is independent of the wrapping PKP — and `wrappedSeed` tags its root explicitly via `wrapSource` (`"dstack-k256-pkp/v1"`) — you can migrate `wrappedSeed` inside the TEE via CAS-guarded `PUT /pq/v1/keys/<id>` without touching a single byte of stored ciphertexts:
 
