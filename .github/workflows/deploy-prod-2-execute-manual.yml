@@ -243,7 +243,7 @@ jobs:
           node-version: "22"
 
       - name: Install Phala CLI
-        run: npm install -g phala
+        run: npm install -g phala@1.3.1
 
       - name: Commit deployment to Phala (phase 2)
         env:
@@ -361,7 +361,7 @@ jobs:
         with:
           node-version: "22"
       - name: Install Phala CLI
-        run: npm install -g phala
+        run: npm install -g phala@1.3.1
       - name: Read the deployed replica's instance id
         id: instance
         env:
@@ -436,7 +436,7 @@ jobs:
         with:
           node-version: "22"
       - name: Install Phala CLI
-        run: npm install -g phala
+        run: npm install -g phala@1.3.1
       - name: Stop the lane's other running replicas
         env:
           PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
@@ -471,7 +471,7 @@ jobs:
         with:
           node-version: "22"
       - name: Install Phala CLI
-        run: npm install -g phala
+        run: npm install -g phala@1.3.1
       - name: Stop the failed replica and keep the previous one serving
         env:
           PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
