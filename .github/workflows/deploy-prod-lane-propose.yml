@@ -112,10 +112,10 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Install Phala CLI
-        run: npm install -g phala
+        run: npm install -g phala@1.3.1
 
       - name: Provision compose file update (get compose hash)
         id: prepare
@@ -194,7 +194,11 @@ jobs:
             # stopped replicas with no app endpoints. Reject conflicting nodes.
             node_of_cvm() {
               local cvm="$1" json addresses
-              json=$(phala cvms get "$cvm" --json 2>/dev/null) || return 1
+              json=$(phala cvms get "$cvm" --json) || {
+                # The CLI reports API errors on stdout: show why the lookup failed.
+                printf 'phala cvms get %s failed: %s\n' "$cvm" "${json:0:2000}" >&2
+                return 1
+              }
               addresses=$(printf '%s\n' "$json" | jq -r '
                 [.gateway.cname, .endpoints[]?.app, .public_urls[]?.app]
                 | .[] | select(type == "string")') || return 1
@@ -207,7 +211,7 @@ jobs:
               # is only the case if every replica is known to be stopped.
               ALL_STOPPED=true
               for rep in "${PROD_REPLICAS[@]}"; do
-                status=$(phala cvms get "$rep" --json 2>/dev/null | jq -r '.status // empty') || status=""
+                status=$(phala cvms get "$rep" --json | jq -r '.status // empty') || status=""
                 [ "$status" = "stopped" ] || ALL_STOPPED=false
               done
               if [ "$ALL_STOPPED" != "true" ]; then
@@ -242,7 +246,7 @@ jobs:
               # replica running (serving) and the other stopped.
               STOPPED=(); RUNNING=()
               for rep in "${PROD_REPLICAS[@]}"; do
-                status=$(phala cvms get "$rep" --json 2>/dev/null | jq -r '.status // empty') || status=""
+                status=$(phala cvms get "$rep" --json | jq -r '.status // empty') || status=""
                 case "$status" in
                   stopped) STOPPED+=("$rep") ;;
                   running) RUNNING+=("$rep") ;;
