@@ -106,6 +106,11 @@ async function deriveSecret({ context, length, rootEpoch, appEpoch } = {}) {
   if (!(context instanceof Uint8Array)) {
     throw new TypeError('context must be a Uint8Array');
   }
+  // Checked here and not only in the op: the op copies the bytes before it
+  // can look at them, and an oversized context is not worth copying.
+  if (context.byteLength > 1024) {
+    throw new RangeError('context must be at most 1024 bytes');
+  }
   if (!Number.isInteger(length)) {
     throw new TypeError('length must be an integer');
   }

@@ -627,6 +627,10 @@ async fn derive_secret_treats_epoch_zero_as_an_epoch(mut client: TestClient) {
     r#"{ context: new Uint8Array(1025), length: 32 }"#,
     "context must be at most 1024 bytes"
 )]
+#[case::context_far_too_long(
+    r#"{ context: new Uint8Array(8 * 1024 * 1024), length: 32 }"#,
+    "context must be at most 1024 bytes"
+)]
 #[case::epoch_is_negative(
     r#"{ context: new Uint8Array(1), length: 32, rootEpoch: -1 }"#,
     "rootEpoch must be an unsigned 32-bit integer"
