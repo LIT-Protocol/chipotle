@@ -49,19 +49,44 @@ export declare namespace Lit {
      */
     function getPrivateKey({ pkpId }: { pkpId: string }): Promise<string>;
     /**
-     * Get the private key for the currently executing Lit Action
+     * Get the private key for the currently executing Lit Action. The key is a
+     * secp256k1 scalar deterministically derived by the TEE's KMS from this
+     * action's IPFS CID, so it is stable across executions and changes if any
+     * byte of the source changes. No PKP or group permission is required.
+     * Returned as 0x-prefixed hex.
      * @name Lit.Actions.getLitActionPrivateKey
      * @function getLitActionPrivateKey
-     * @returns {Promise<string>} The private key secret
+     * @returns {Promise<string>} The private key secret, 0x-prefixed hex
      */
     function getLitActionPrivateKey(): Promise<string>;
     /**
-     * Derive a secret that only the currently executing Lit Action can derive,
-     * bound to its IPFS CID and to `context`. It has no public key.
+     * Derive a secret that only this Lit Action can derive. The TEE binds it to
+     * this action's IPFS CID and to `context`, so another action, or this action
+     * with another context, gets an unrelated secret. The same action, context,
+     * length and key epochs always give the same bytes.
+     *
+     * `context` separates secrets from each other. It is not access control: any
+     * caller that can run this action can pass any context, so the action must
+     * check who is asking before it uses or returns anything derived from it.
+     *
+     * The secret belongs to the code, not to an account: any account that runs
+     * this action with the same context gets the same secret, and it outlives
+     * the account that first used it.
+     *
+     * Unlike `getLitActionPrivateKey`, the secret has no public key, and it does
+     * not descend from a key that has one. It is available only when the
+     * deployment's key root supports that, and fails otherwise.
+     *
+     * Store `rootEpoch` and `appEpoch` next to whatever you encrypt, and pass them
+     * back to derive the same secret after a key rotation. While a rotation rolls
+     * out, replicas can be at different epochs: a call without epochs is not
+     * stable across them, and a call that names a new epoch can fail on a replica
+     * that has not restarted yet.
+     * Counts toward the per-execution key-operation limit.
      * @name Lit.Actions.deriveSecret
      * @function deriveSecret
      * @param {Object} params
-     * @param {Uint8Array} params.context Domain-separation bytes, at most 1024
+     * @param {Uint8Array} params.context Domain-separation bytes, at most 1024. Encode structured values canonically.
      * @param {number} params.length Length of the secret in bytes, 16 to 64
      * @param {number} [params.rootEpoch] Key root epoch to derive under; defaults to the current one
      * @param {number} [params.appEpoch] App key epoch to derive under; defaults to the current one
@@ -72,14 +97,21 @@ export declare namespace Lit {
       length,
       rootEpoch,
       appEpoch,
-    }: {
+    }?: {
       context: Uint8Array;
       length: number;
       rootEpoch?: number;
       appEpoch?: number;
-    }): Promise<{ secret: Uint8Array; rootEpoch: number; appEpoch: number }>;
+    }): Promise<{
+      secret: Uint8Array;
+      rootEpoch: number;
+      appEpoch: number;
+    }>;
     /**
-     * Get the public key for a Lit Action by IPFS ID
+     * Get the public key for a Lit Action by IPFS ID. Works for any CID with no
+     * group permission (the key is public). Use it to verify signatures or
+     * receipts produced by another action. Returned as 0x-prefixed SEC1 hex.
+     * Counts toward the per-execution key-operation limit.
      * @name Lit.Actions.getLitActionPublicKey
      * @function getLitActionPublicKey
      * @param {Object} params
@@ -92,7 +124,8 @@ export declare namespace Lit {
       ipfsId: string;
     }): Promise<string>;
     /**
-     * Get the wallet address for a Lit Action by IPFS ID
+     * Get the EVM wallet address for a Lit Action by IPFS ID. Works for any CID
+     * with no group permission. Counts toward the per-execution key-operation limit.
      * @name Lit.Actions.getLitActionWalletAddress
      * @function getLitActionWalletAddress
      * @param {Object} params
@@ -104,6 +137,60 @@ export declare namespace Lit {
     }: {
       ipfsId: string;
     }): Promise<string>;
+    /**
+     * Log and return details of all modules imported by this Lit Action.
+     * Returns an array of objects with the resolved CDN URL and SHA-384 integrity
+     * hash for each imported module. The details are also written to the action's
+     * console log via the print opCode.
+     * @name Lit.Actions.showImportDetails
+     * @function showImportDetails
+     * @returns {Array<{url: string, hash: string}>} Array of imported module details
+     */
+    function showImportDetails(): Array<{
+      url: string;
+      hash: string;
+    }>;
+    /**
+     * Outbound HTTP that can egress through a per-request authenticated proxy, so a
+     * Lit Action can reach a venue (e.g. Binance) from a chosen non-US IP even
+     * though the enclave's own egress is geo-blocked. For an `https://` URL, TLS to
+     * the destination is end-to-end through the proxy's CONNECT tunnel and the proxy
+     * sees only host:port, never your credentials or payloads. A plain `http://` URL
+     * goes through the proxy in cleartext, so always use `https://` for anything
+     * sensitive. Redirects are NOT followed - a 3xx is returned to you as-is so a
+     * redirect can't replay your headers/body to another host. Counts against the
+     * same per-action fetch quota as the global `fetch`. The response body is
+     * decoded as UTF-8 text (use it for JSON/text APIs); a binary response would be
+     * corrupted, so this is text-only.
+     * @name Lit.Actions.proxiedFetch
+     * @function proxiedFetch
+     * @param {Object} params
+     * @param {string} params.url The absolute URL to request.
+     * @param {string} [params.method] HTTP method (default "GET").
+     * @param {Object|Array<[string,string]>} [params.headers] Request headers.
+     * @param {string} [params.body] Request body.
+     * @param {string} [params.proxy] Proxy URL `http(s)://[user:pass@]host:port`. Omit (or pass null) for a deliberate direct request; a supplied-but-empty value is rejected so a misconfigured proxy can't silently egress direct.
+     * @returns {Promise<{status:number, ok:boolean, headers:Object, text:()=>Promise<string>, json:()=>Promise<any>}>}
+     */
+    function proxiedFetch({
+      url,
+      method,
+      headers,
+      body,
+      proxy,
+    }?: {
+      url: string;
+      method?: string;
+      headers?: any | Array<[string, string]>;
+      body?: string;
+      proxy?: string;
+    }): Promise<{
+      status: number;
+      ok: boolean;
+      headers: any;
+      text: () => Promise<string>;
+      json: () => Promise<any>;
+    }>;
   }
 
   export namespace Auth {

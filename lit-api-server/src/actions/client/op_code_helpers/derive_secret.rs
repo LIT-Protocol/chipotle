@@ -75,7 +75,8 @@ async fn derive_secret_at(
 }
 
 /// Turn dstack's answer into the action's secret, or into an error the action
-/// can act on: "not available" means stop, anything else may be retried.
+/// can act on: "not available" means stop, on this deployment or under the
+/// epochs it named, and anything else may be retried.
 fn from_root(
     root: Result<DeriveSecretRoot, GetSecretError>,
     ipfs_id: &str,
@@ -85,6 +86,9 @@ fn from_root(
     let root = root.map_err(|e| match e {
         GetSecretError::Unavailable(reason) => {
             anyhow!("deriveSecret is not available on this deployment: {reason}")
+        }
+        GetSecretError::UnavailableAtEpoch(reason) => {
+            anyhow!("deriveSecret is not available under the requested key epochs: {reason}")
         }
         GetSecretError::Failed(reason) => anyhow!("Unable to derive secret: {reason}"),
     })?;
@@ -218,6 +222,30 @@ mod tests {
     fn the_cid_and_the_context_cannot_trade_bytes() {
         assert_ne!(derive("Qmab", b"c", 32), derive("Qma", b"bc", 32));
         assert_ne!(derive("Qmab", b"", 32), derive("Qma", b"b", 32));
+    }
+
+    /// The three ways dstack gives no secret reach the action in words that
+    /// tell it what to do: stop, stop for these epochs, or try again.
+    #[test]
+    fn each_refusal_tells_the_action_what_to_do() {
+        let message = |error| {
+            from_root(Err(error), CID_A, b"c", 32)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            message(GetSecretError::Unavailable("no seed".to_string())),
+            "deriveSecret is not available on this deployment: no seed"
+        );
+        assert_eq!(
+            message(GetSecretError::UnavailableAtEpoch("no seed".to_string())),
+            "deriveSecret is not available under the requested key epochs: no seed"
+        );
+        assert_eq!(
+            message(GetSecretError::Failed("no answer".to_string())),
+            "Unable to derive secret: no answer"
+        );
     }
 
     #[test]
@@ -438,11 +466,54 @@ mod tests {
         std::os::unix::fs::symlink(target, link).unwrap();
     }
 
-    /// The ways a secret could show up in a log line: as hex, or as the list
-    /// of numbers that `{:?}` prints for bytes.
-    fn renderings(secret: &[u8]) -> [String; 2] {
-        let numbers: Vec<String> = secret.iter().take(8).map(u8::to_string).collect();
-        [hex::encode(secret), numbers.join(", ")]
+    /// The ways a secret could show up in a log line: as hex in either case,
+    /// as base64, as the list of numbers that `{:?}` prints for a `Vec<u8>`,
+    /// and as the escaped byte string that `{:?}` prints for `bytes::Bytes`.
+    /// The last two are checked by their first eight bytes.
+    ///
+    /// This is a list of encodings, not a proof: a secret inside a larger
+    /// encoded message, say a base64 of the whole gRPC frame, is not found.
+    fn renderings(secret: &[u8]) -> [String; 5] {
+        let start = &secret[..8];
+        let numbers: Vec<String> = start.iter().map(u8::to_string).collect();
+        let escaped: String = start
+            .iter()
+            .map(|&byte| match byte {
+                b'\n' => "\\n".to_string(),
+                b'\r' => "\\r".to_string(),
+                b'\t' => "\\t".to_string(),
+                b'\\' => "\\\\".to_string(),
+                b'"' => "\\\"".to_string(),
+                0 => "\\0".to_string(),
+                0x20..=0x7e => char::from(byte).to_string(),
+                _ => format!("\\x{byte:02x}"),
+            })
+            .collect();
+        [
+            hex::encode(secret),
+            hex::encode_upper(secret),
+            base64_light::base64_encode_bytes(secret)
+                .trim_end_matches('=')
+                .to_string(),
+            numbers.join(", "),
+            escaped,
+        ]
+    }
+
+    /// The renderings are what the log checks stand on, so they are pinned.
+    #[test]
+    fn renderings_cover_the_usual_encodings_of_bytes() {
+        let secret = [0xab, 0x00, b'a', b'"', b'\\', b'\n', 0x7f, 0xff, 0x01];
+        assert_eq!(
+            renderings(&secret),
+            [
+                "ab0061225c0a7fff01",
+                "AB0061225C0A7FFF01",
+                "qwBhIlwKf/8B",
+                "171, 0, 97, 34, 92, 10, 127, 255",
+                r#"\xab\0a\"\\\n\x7f\xff"#,
+            ]
+        );
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
@@ -546,6 +617,11 @@ mod tests {
     /// The op handler finds dstack through `DSTACK_SOCKET`, as a deployment
     /// does. The variable must name a path where no socket is: the test makes
     /// it a symlink to the simulator it is testing against.
+    ///
+    /// Run it filtered, as above, and not with `--include-ignored`. It
+    /// repoints `DSTACK_SOCKET` and restarts simulators as it goes, and the
+    /// tests that use a dstack socket when one is present read the same path:
+    /// run next to this one they would see the agent change or vanish.
     #[tokio::test]
     #[ignore = "needs DSTACK_SIMULATOR_DIR, LIT_ACTIONS_SERVER_BIN and DSTACK_SOCKET"]
     async fn lit_action_derives_secrets_through_the_runtime() {

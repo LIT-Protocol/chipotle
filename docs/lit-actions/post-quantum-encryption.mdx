@@ -253,7 +253,7 @@ Limits to design around:
 - **`context` is domain separation, not access control.** Any caller that can run the action can pass any context. Check who is asking before you use the secret.
 - **A new CID is a new secret.** Changing one byte of the action changes every secret it derives. Plan the migration: the old action re-wraps to the new one.
 - **No erasure.** A derived secret exists as long as the root does. Keep the envelope store when you need `delete`.
-- **Epochs.** By default the secret is derived under the key epochs the TEE booted with, and those change when a key rotation is followed by a restart. Store `rootEpoch` and `appEpoch` next to your ciphertext and pass them back to decrypt.
+- **Epochs.** By default the secret is derived under the key epochs the TEE booted with, and those change when a key rotation is followed by a restart. Store `rootEpoch` and `appEpoch` next to your ciphertext and pass them back to decrypt. A call that names epochs from before the key root supported secrets fails with `deriveSecret is not available under the requested key epochs`; that says nothing about the current epochs.
 - **Rotation windows.** While a key rotation rolls out, replicas can be at different epochs. Two calls without epochs may then return different secrets, and a call that pins a new epoch fails on a replica that has not restarted yet. Never treat an unpinned secret as stable, and retry a pinned call that reports an epoch newer than the current one.
 - **Scope of the claim.** The secret has no public parent. That says nothing about how the key management service provisions, replicates or backs up the root itself.
 

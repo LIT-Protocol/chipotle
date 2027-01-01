@@ -131,11 +131,18 @@ pub struct DstackSecret {
 }
 
 /// Why `GetSecret` gave no secret.
+///
+/// The reasons are returned to the action, so they name no path, address or
+/// transport detail of this server: those go to the log.
 #[derive(Debug)]
 pub enum GetSecretError {
-    /// The agent cannot serve secrets at all: it predates `GetSecret`, or its
-    /// key root is not key format v2. Retrying cannot help.
+    /// This deployment cannot serve secrets at all: there is no dstack agent,
+    /// the agent predates `GetSecret`, or its current key root is not key
+    /// format v2. Retrying cannot help.
     Unavailable(String),
+    /// The key epochs the caller named serve no secrets, whatever the current
+    /// ones do. Retrying with the same epochs cannot help.
+    UnavailableAtEpoch(String),
     /// Anything else: a refused epoch, a transport error, a malformed answer.
     Failed(String),
 }
@@ -143,7 +150,9 @@ pub enum GetSecretError {
 impl std::fmt::Display for GetSecretError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unavailable(reason) | Self::Failed(reason) => f.write_str(reason),
+            Self::Unavailable(reason) | Self::UnavailableAtEpoch(reason) | Self::Failed(reason) => {
+                f.write_str(reason)
+            }
         }
     }
 }
@@ -163,7 +172,12 @@ pub async fn get_secret(
     root_epoch: Option<u32>,
     app_epoch: Option<u32>,
 ) -> Result<DstackSecret, GetSecretError> {
-    let socket_path = get_socket_path().map_err(GetSecretError::Failed)?;
+    // Without a socket there is no agent to ask, now or on a retry. The
+    // lookup error names the socket path, which the action has no use for.
+    let socket_path = get_socket_path().map_err(|e| {
+        tracing::warn!(error = %e, "GetSecret: no dstack socket");
+        GetSecretError::Unavailable("this server has no dstack agent".to_string())
+    })?;
     secret_at(&socket_path, domain, length, root_epoch, app_epoch).await
 }
 
@@ -182,11 +196,18 @@ pub(super) async fn secret_at(
     }
     let failed = |reason: String| GetSecretError::Failed(reason);
 
+    // A transport error names the socket and the URL. It is logged here and
+    // the action is told only that the agent did not answer.
+    let unanswered = |e: reqwest::Error| {
+        tracing::warn!(error = %e, "GetSecret: the dstack agent did not answer");
+        failed("the dstack agent did not answer".to_string())
+    };
+
     let client = reqwest::Client::builder()
         .unix_socket(socket_path.to_owned())
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| failed(format!("failed to create secret client: {e}")))?;
+        .map_err(unanswered)?;
     let mut request = serde_json::json!({ "domain": domain, "length": length });
     if let Some(epoch) = root_epoch {
         request["root_epoch"] = epoch.into();
@@ -199,7 +220,7 @@ pub(super) async fn secret_at(
         .json(&request)
         .send()
         .await
-        .map_err(|e| failed(format!("failed to get secret: {e}")))?;
+        .map_err(unanswered)?;
 
     let status = response.status().as_u16();
     if !response.status().is_success() {
@@ -211,9 +232,15 @@ pub(super) async fn secret_at(
             .and_then(|json| json.get("error")?.as_str().map(str::to_owned))
             .unwrap_or_else(|| "no reason given".to_string());
         return Err(match status {
-            // 501: the key root has no app key seed. 404: no `/v1` mount or no
-            // such method, so the agent is older than `GetSecret`.
+            // 501: the key root has no app key seed. When the caller named an
+            // epoch, that says nothing about the current one: an epoch from
+            // before the move to key format v2 is refused the same way.
+            501 if root_epoch.is_some() || app_epoch.is_some() => {
+                GetSecretError::UnavailableAtEpoch(reason)
+            }
             501 => GetSecretError::Unavailable(reason),
+            // 404: no `/v1` mount or no such method, so the agent is older
+            // than `GetSecret`.
             404 => {
                 GetSecretError::Unavailable("the dstack agent does not serve GetSecret".to_string())
             }
@@ -223,10 +250,10 @@ pub(super) async fn secret_at(
         });
     }
 
-    let mut response: Response = response
-        .json()
-        .await
-        .map_err(|e| failed(format!("invalid secret response: {e}")))?;
+    let mut response: Response = response.json().await.map_err(|e| {
+        tracing::warn!(error = %e, "GetSecret: malformed answer");
+        failed("the dstack agent sent a malformed secret response".to_string())
+    })?;
     // Best effort: the HTTP client's own copy of the body is out of reach.
     let secret = hex::decode(&response.secret).map(Zeroizing::new);
     response.secret.zeroize();
@@ -628,6 +655,56 @@ mod secret_tests {
         assert!(matches!(&err, GetSecretError::Unavailable(r) if r.contains("key format v2")));
     }
 
+    /// The same 501 for a call that named an epoch is about that epoch only:
+    /// an epoch from before key format v2 has no seed while the current one
+    /// may. It must not read as "this deployment cannot".
+    #[tokio::test]
+    async fn a_named_epoch_without_a_seed_is_unavailable_at_that_epoch() {
+        let (_socket_file, socket, _seen) = serve(
+            "501 Not Implemented",
+            r#"{"error":"secrets need an app key seed, which only a KMS root epoch of key format v2 provides"}"#.to_string(),
+        );
+        for (root, app) in [(Some(0), None), (None, Some(0)), (Some(0), Some(0))] {
+            let err = secret_at(&socket, "d", 32, root, app).await.err().unwrap();
+            assert!(
+                matches!(&err, GetSecretError::UnavailableAtEpoch(r) if r.contains("key format v2")),
+                "{err}"
+            );
+        }
+    }
+
+    /// An agent that cannot be reached is a failure the action may retry, and
+    /// the action is not told where this server looks for it.
+    #[tokio::test]
+    async fn an_unreachable_agent_is_reported_without_its_address() {
+        let socket = std::env::temp_dir().join(format!(
+            "lit-dstack-secret-absent-{}.sock",
+            std::process::id()
+        ));
+        let socket = socket.to_string_lossy();
+        let err = secret_at(&socket, "d", 32, None, None).await.err().unwrap();
+        assert!(
+            matches!(&err, GetSecretError::Failed(r) if r == "the dstack agent did not answer"),
+            "{err}"
+        );
+    }
+
+    /// A malformed answer is reported without repeating any of it.
+    #[tokio::test]
+    async fn a_malformed_answer_is_reported_without_its_content() {
+        for body in [
+            r#"{"secret":"abab","root_epoch":"abab-canary","app_epoch":0}"#,
+            "abab-canary",
+        ] {
+            let (_socket_file, socket, _seen) = serve("200 OK", body.to_string());
+            let err = secret_at(&socket, "d", 32, None, None).await.err().unwrap();
+            assert!(
+                matches!(&err, GetSecretError::Failed(r) if r == "the dstack agent sent a malformed secret response"),
+                "{err}"
+            );
+        }
+    }
+
     /// An agent older than `GetSecret` answers 404, with or without a `/v1`
     /// mount.
     #[tokio::test]
@@ -732,7 +809,7 @@ mod secret_tests {
             Err(GetSecretError::Unavailable(reason)) => {
                 println!("dstack serves no secrets: {reason}");
             }
-            Err(GetSecretError::Failed(reason)) => panic!("{reason}"),
+            Err(e) => panic!("{e}"),
         }
     }
 
