@@ -12,20 +12,25 @@
 *   [getPrivateKey][8]
     *   [Parameters][9]
 *   [getLitActionPrivateKey][10]
-*   [getLitActionPublicKey][11]
+*   [deriveSecret][11]
     *   [Parameters][12]
-*   [getLitActionWalletAddress][13]
+*   [getLitActionPublicKey][13]
     *   [Parameters][14]
-*   [Action Utilities][15]
-*   [setResponse][16]
-    *   [Parameters][17]
-*   [Runtime Globals][18]
-*   [LitActions][19]
-*   [ethers][20]
+*   [getLitActionWalletAddress][15]
+    *   [Parameters][16]
+*   [Action Utilities][17]
+*   [setResponse][18]
+    *   [Parameters][19]
+*   [Runtime Globals][20]
+*   [LitActions][21]
+*   [ethers][22]
+*   [showImportDetails][23]
+*   [proxiedFetch][24]
+    *   [Parameters][25]
 
 ## Welcome
 
-Welcome to the Lit Actions SDK Docs.  These functions can be used inside a Lit Action.  You should prefix each function with "Lit.Actions." so to call "isPermittedAction()" you should do "Lit.Actions.isPermittedAction()"  To understand how these functions fit together, please view the documentation for this SDK, located at [https://developer.litprotocol.com/][21]
+Welcome to the Lit Actions SDK Docs.  These functions can be used inside a Lit Action.  You should prefix each function with "Lit.Actions." so to call "isPermittedAction()" you should do "Lit.Actions.isPermittedAction()"  To understand how these functions fit together, please view the documentation for this SDK, located at [https://developer.litprotocol.com/][26]
 
 ## Encryption
 
@@ -35,12 +40,12 @@ Encryption and decryption functions.  These functions are used to encrypt and de
 
 ### Parameters
 
-*   `params` **[Object][22]**&#x20;
+*   `params` **[Object][27]**&#x20;
 
-    *   `params.pkpId` **[string][23]** The ID of the PKP
-    *   `params.message` **[string][23]** The message to encrypt
+    *   `params.pkpId` **[string][28]** The ID of the PKP
+    *   `params.message` **[string][28]** The message to encrypt
 
-Returns **[Promise][24]<[string][23]>** The ciphertext
+Returns **[Promise][29]<[string][28]>** The ciphertext
 
 ## Lit.Actions.Decrypt
 
@@ -48,12 +53,12 @@ Decrypt data using AES with a symmetric key
 
 ### Parameters
 
-*   `params` **[Object][22]**&#x20;
+*   `params` **[Object][27]**&#x20;
 
-    *   `params.pkpId` **[string][23]** The ID of the PKP
-    *   `params.ciphertext` **[string][23]** The ciphertext to decrypt
+    *   `params.pkpId` **[string][28]** The ID of the PKP
+    *   `params.ciphertext` **[string][28]** The ciphertext to decrypt
 
-Returns **[Promise][24]<[string][23]>** The decrypted plaintext
+Returns **[Promise][29]<[string][28]>** The decrypted plaintext
 
 ## PKP Keys
 
@@ -65,41 +70,86 @@ Get the private key for a PKP wallet
 
 ### Parameters
 
-*   `params` **[Object][22]**&#x20;
+*   `params` **[Object][27]**&#x20;
 
-    *   `params.pkpId` **[string][23]** The ID of the PKP
+    *   `params.pkpId` **[string][28]** The ID of the PKP
 
-Returns **[Promise][24]<[string][23]>** The private key secret
+Returns **[Promise][29]<[string][28]>** The private key secret
 
 ## Lit.Actions.getLitActionPrivateKey
 
-Get the private key for the currently executing Lit Action
+Get the private key for the currently executing Lit Action. The key is a
+secp256k1 scalar deterministically derived by the TEE's KMS from this
+action's IPFS CID, so it is stable across executions and changes if any
+byte of the source changes. No PKP or group permission is required.
+Returned as 0x-prefixed hex.
 
-Returns **[Promise][24]<[string][23]>** The private key secret
+Returns **[Promise][29]<[string][28]>** The private key secret, 0x-prefixed hex
+
+## Lit.Actions.deriveSecret
+
+Derive a secret that only this Lit Action can derive. The TEE binds it to
+this action's IPFS CID and to `context`, so another action, or this action
+with another context, gets an unrelated secret. The same action, context,
+length and key epochs always give the same bytes.
+
+`context` separates secrets from each other. It is not access control: any
+caller that can run this action can pass any context, so the action must
+check who is asking before it uses or returns anything derived from it.
+
+The secret belongs to the code, not to an account: any account that runs
+this action with the same context gets the same secret, and it outlives
+the account that first used it.
+
+Unlike `getLitActionPrivateKey`, the secret has no public key, and it does
+not descend from a key that has one. It is available only when the
+deployment's key root supports that, and fails otherwise.
+
+Store `rootEpoch` and `appEpoch` next to whatever you encrypt, and pass them
+back to derive the same secret after a key rotation. While a rotation rolls
+out, replicas can be at different epochs: a call without epochs is not
+stable across them, and a call that names a new epoch can fail on a replica
+that has not restarted yet.
+Counts toward the per-execution key-operation limit.
+
+### Parameters
+
+*   `params` **[Object][27]**&#x20;
+
+    *   `params.context` **[Uint8Array][30]** Domain-separation bytes, at most 1024. Encode structured values canonically.
+    *   `params.length` **[number][31]** Length of the secret in bytes, 16 to 64
+    *   `params.rootEpoch` **[number][31]?** Key root epoch to derive under; defaults to the current one
+    *   `params.appEpoch` **[number][31]?** App key epoch to derive under; defaults to the current one
+
+Returns **[Promise][29]<{secret: [Uint8Array][30], rootEpoch: [number][31], appEpoch: [number][31]}>** The secret and the epochs it was derived under
 
 ## Lit.Actions.getLitActionPublicKey
 
-Get the public key for a Lit Action by IPFS ID
+Get the public key for a Lit Action by IPFS ID. Works for any CID with no
+group permission (the key is public). Use it to verify signatures or
+receipts produced by another action. Returned as 0x-prefixed SEC1 hex.
+Counts toward the per-execution key-operation limit.
 
 ### Parameters
 
-*   `params` **[Object][22]**&#x20;
+*   `params` **[Object][27]**&#x20;
 
-    *   `params.ipfsId` **[string][23]** The IPFS ID of the Lit Action
+    *   `params.ipfsId` **[string][28]** The IPFS ID of the Lit Action
 
-Returns **[Promise][24]<[string][23]>** The public key
+Returns **[Promise][29]<[string][28]>** The public key
 
 ## Lit.Actions.getLitActionWalletAddress
 
-Get the wallet address for a Lit Action by IPFS ID
+Get the EVM wallet address for a Lit Action by IPFS ID. Works for any CID
+with no group permission. Counts toward the per-execution key-operation limit.
 
 ### Parameters
 
-*   `params` **[Object][22]**&#x20;
+*   `params` **[Object][27]**&#x20;
 
-    *   `params.ipfsId` **[string][23]** The IPFS ID of the Lit Action
+    *   `params.ipfsId` **[string][28]** The IPFS ID of the Lit Action
 
-Returns **[Promise][24]<[string][23]>** The wallet address
+Returns **[Promise][29]<[string][28]>** The wallet address
 
 ## Action Utilities
 
@@ -111,7 +161,7 @@ Set the response returned to the client
 
 ### Parameters
 
-*   `params` **[Object][22]**&#x20;
+*   `params` **[Object][27]**&#x20;
 
     *   `params.response` **any** The response to send to the client. If this is not a string, it will be JSON-encoded before being sent. A value of undefined is encoded as null.
 
@@ -128,6 +178,39 @@ This alias is injected in the Lit Action execution environment and mirrors `Lit.
 
 The ethers.js v5 API exposed to Lit Actions for interacting with EVM chains.
 Includes wallets, providers, contracts, and cryptographic helpers.
+
+## Lit.Actions.showImportDetails
+
+Log and return details of all modules imported by this Lit Action.
+Returns an array of objects with the resolved CDN URL and SHA-384 integrity
+hash for each imported module. The details are also written to the action's
+console log via the print opCode.
+
+Returns **[Array][32]<{url: [string][28], hash: [string][28]}>** Array of imported module details
+
+## Lit.Actions.proxiedFetch
+
+Outbound HTTP that can egress through a per-request authenticated proxy, so a
+Lit Action can reach a venue (e.g. Binance) from a chosen non-US IP even
+though the enclave's own egress is geo-blocked. For an `https://` URL, TLS to
+the destination is end-to-end through the proxy's CONNECT tunnel and the proxy
+sees only host:port, never your credentials or payloads. A plain `http://` URL
+goes through the proxy in cleartext, so always use `https://` for anything
+sensitive. Redirects are NOT followed - a 3xx is returned to you as-is so a
+redirect can't replay your headers/body to another host. Counts against the
+same per-action fetch quota as the global `fetch`. The response body is
+decoded as UTF-8 text (use it for JSON/text APIs); a binary response would be
+corrupted, so this is text-only.
+
+### Parameters
+
+*   `params` **[Object][27]**&#x20;
+
+    *   `params.url` **[string][28]** The absolute URL to request.
+    *   `params.method` **[string][28]?** HTTP method (default "GET").
+    *   `params.headers` **([Object][27] | [Array][32]<\[[string][28], [string][28]]>)?** Request headers.
+    *   `params.body` **[string][28]?** Request body.
+    *   `params.proxy` **[string][28]?** Proxy URL `http(s)://[user:pass@]host:port`. Omit (or pass null) for a deliberate direct request; a supplied-but-empty value is rejected so a misconfigured proxy can't silently egress direct.
 
 [1]: #welcome
 
@@ -149,30 +232,46 @@ Includes wallets, providers, contracts, and cryptographic helpers.
 
 [10]: #getlitactionprivatekey
 
-[11]: #getlitactionpublickey
+[11]: #derivesecret
 
 [12]: #parameters-3
 
-[13]: #getlitactionwalletaddress
+[13]: #getlitactionpublickey
 
 [14]: #parameters-4
 
-[15]: #action-utilities
+[15]: #getlitactionwalletaddress
 
-[16]: #setresponse
+[16]: #parameters-5
 
-[17]: #parameters-5
+[17]: #action-utilities
 
-[18]: #runtime-globals
+[18]: #setresponse
 
-[19]: #litactions
+[19]: #parameters-6
 
-[20]: #ethers
+[20]: #runtime-globals
 
-[21]: https://developer.litprotocol.com/
+[21]: #litactions
 
-[22]: https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Object
+[22]: #ethers
 
-[23]: https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/String
+[23]: #showimportdetails
 
-[24]: https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Promise
+[24]: #proxiedfetch
+
+[25]: #parameters-7
+
+[26]: https://developer.litprotocol.com/
+
+[27]: https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Object
+
+[28]: https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/String
+
+[29]: https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Promise
+
+[30]: https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Uint8Array
+
+[31]: https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Number
+
+[32]: https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Array

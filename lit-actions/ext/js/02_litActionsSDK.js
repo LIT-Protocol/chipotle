@@ -70,6 +70,69 @@ function getLitActionPrivateKey() {
 }
 
 /**
+ * Derive a secret that only this Lit Action can derive. The TEE binds it to
+ * this action's IPFS CID and to `context`, so another action, or this action
+ * with another context, gets an unrelated secret. The same action, context,
+ * length and key epochs always give the same bytes.
+ *
+ * `context` separates secrets from each other. It is not access control: any
+ * caller that can run this action can pass any context, so the action must
+ * check who is asking before it uses or returns anything derived from it.
+ *
+ * The secret belongs to the code, not to an account: any account that runs
+ * this action with the same context gets the same secret, and it outlives
+ * the account that first used it.
+ *
+ * Unlike `getLitActionPrivateKey`, the secret has no public key, and it does
+ * not descend from a key that has one. It is available only when the
+ * deployment's key root supports that, and fails otherwise.
+ *
+ * Store `rootEpoch` and `appEpoch` next to whatever you encrypt, and pass them
+ * back to derive the same secret after a key rotation. While a rotation rolls
+ * out, replicas can be at different epochs: a call without epochs is not
+ * stable across them, and a call that names a new epoch can fail on a replica
+ * that has not restarted yet.
+ * Counts toward the per-execution key-operation limit.
+ * @name Lit.Actions.deriveSecret
+ * @function deriveSecret
+ * @param {Object} params
+ * @param {Uint8Array} params.context Domain-separation bytes, at most 1024. Encode structured values canonically.
+ * @param {number} params.length Length of the secret in bytes, 16 to 64
+ * @param {number} [params.rootEpoch] Key root epoch to derive under; defaults to the current one
+ * @param {number} [params.appEpoch] App key epoch to derive under; defaults to the current one
+ * @returns {Promise<{secret: Uint8Array, rootEpoch: number, appEpoch: number}>} The secret and the epochs it was derived under
+ */
+async function deriveSecret({ context, length, rootEpoch, appEpoch } = {}) {
+  if (!(context instanceof Uint8Array)) {
+    throw new TypeError('context must be a Uint8Array');
+  }
+  // Checked here and not only in the op: the op copies the bytes before it
+  // can look at them, and an oversized context is not worth copying.
+  if (context.byteLength > 1024) {
+    throw new RangeError('context must be at most 1024 bytes');
+  }
+  if (!Number.isInteger(length)) {
+    throw new TypeError('length must be an integer');
+  }
+  // Checked here and not only in the op: the op takes a u32, and a larger
+  // integer would wrap into range on the way in.
+  if (length < 16 || length > 64) {
+    throw new RangeError('length must be between 16 and 64 bytes');
+  }
+  const epoch = (value, name) => {
+    if (value === undefined || value === null) return null;
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+      throw new TypeError(`${name} must be an unsigned 32-bit integer`);
+    }
+    return value;
+  };
+  return await ops.op_derive_secret(context, length, {
+    rootEpoch: epoch(rootEpoch, 'rootEpoch'),
+    appEpoch: epoch(appEpoch, 'appEpoch'),
+  });
+}
+
+/**
  * Get the public key for a Lit Action by IPFS ID. Works for any CID with no
  * group permission (the key is public). Use it to verify signatures or
  * receipts produced by another action. Returned as 0x-prefixed SEC1 hex.
@@ -166,6 +229,7 @@ globalThis.LitActions = {
   Decrypt,
   getPrivateKey,
   getLitActionPrivateKey,
+  deriveSecret,
   getLitActionPublicKey,
   getLitActionWalletAddress,
   setResponse,

@@ -110,6 +110,10 @@ impl TestClient {
                     .take::<GetLitActionPrivateKeyResponse>()
                     .into()
             }
+            UnionResponse::DeriveSecret(req) => {
+                self.messages.put(req);
+                self.messages.take::<DeriveSecretResponse>().into()
+            }
             UnionResponse::GetLitActionPublicKey(req) => {
                 self.messages.put(req);
                 self.messages.take::<GetLitActionPublicKeyResponse>().into()
@@ -516,6 +520,137 @@ async fn set_response(mut client: TestClient) {
 
     assert_eq!(client.received::<SetResponseRequest>().response, "OK");
     assert!(client.received::<ExecutionResult>().success);
+}
+
+/// `deriveSecret` forwards the context bytes, the length and the optional
+/// epochs, never a CID, and hands the action the secret as a `Uint8Array`
+/// together with the epochs the server reports.
+#[rstest]
+#[tokio::test]
+async fn derive_secret(mut client: TestClient) {
+    client
+        .respond_with(DeriveSecretResponse {
+            secret: vec![0xab; 32],
+            root_epoch: 3,
+            app_epoch: 1,
+        })
+        .respond_with(SetResponseResponse {})
+        .execute_js(indoc! {r#"
+            async function main() {
+                const { secret, rootEpoch, appEpoch } = await Lit.Actions.deriveSecret({
+                    context: new TextEncoder().encode("vault-wrap/v1"),
+                    length: 32,
+                    rootEpoch: 3,
+                });
+                Lit.Actions.setResponse({ response: {
+                    isBytes: secret instanceof Uint8Array,
+                    length: secret.length,
+                    first: secret[0],
+                    rootEpoch,
+                    appEpoch,
+                }});
+            }
+        "#})
+        .await
+        .unwrap();
+
+    let request = client.received::<DeriveSecretRequest>();
+    assert_eq!(request.context, b"vault-wrap/v1");
+    assert_eq!(request.length, 32);
+    assert_eq!(request.root_epoch, Some(3));
+    assert_eq!(request.app_epoch, None);
+    assert_eq!(
+        client.received::<SetResponseRequest>().response,
+        r#"{"isBytes":true,"length":32,"first":171,"rootEpoch":3,"appEpoch":1}"#
+    );
+    assert!(client.received::<ExecutionResult>().success);
+}
+
+/// Epoch zero is an epoch, not "unset". A zero the action names reaches the
+/// server as zero, where a falsy check would have dropped it and derived under
+/// the current epochs, and a zero the server reports reaches the action.
+#[rstest]
+#[tokio::test]
+async fn derive_secret_treats_epoch_zero_as_an_epoch(mut client: TestClient) {
+    client
+        .respond_with(DeriveSecretResponse {
+            secret: vec![0xab; 16],
+            root_epoch: 0,
+            app_epoch: 0,
+        })
+        .respond_with(SetResponseResponse {})
+        .execute_js(indoc! {r#"
+            async function main() {
+                const { rootEpoch, appEpoch } = await Lit.Actions.deriveSecret({
+                    context: new Uint8Array(0),
+                    length: 16,
+                    rootEpoch: 0,
+                    appEpoch: 0,
+                });
+                Lit.Actions.setResponse({ response: {
+                    rootEpoch,
+                    appEpoch,
+                    bothAreZero: rootEpoch === 0 && appEpoch === 0,
+                }});
+            }
+        "#})
+        .await
+        .unwrap();
+
+    let request = client.received::<DeriveSecretRequest>();
+    assert_eq!(request.context, b"");
+    assert_eq!((request.root_epoch, request.app_epoch), (Some(0), Some(0)));
+    assert_eq!(
+        client.received::<SetResponseRequest>().response,
+        r#"{"rootEpoch":0,"appEpoch":0,"bothAreZero":true}"#
+    );
+    assert!(client.received::<ExecutionResult>().success);
+}
+
+/// Bad arguments fail in the runtime, before anything is sent to the server.
+#[rstest]
+#[case::context_is_a_string(r#"{ context: "vault", length: 32 }"#, "context must be a Uint8Array")]
+#[case::length_is_missing(r#"{ context: new Uint8Array(1) }"#, "length must be an integer")]
+#[case::length_too_short(
+    r#"{ context: new Uint8Array(1), length: 15 }"#,
+    "length must be between 16 and 64 bytes"
+)]
+#[case::length_too_long(
+    r#"{ context: new Uint8Array(1), length: 65 }"#,
+    "length must be between 16 and 64 bytes"
+)]
+#[case::length_beyond_u32(
+    r#"{ context: new Uint8Array(1), length: 4294967328 }"#,
+    "length must be between 16 and 64 bytes"
+)]
+#[case::context_too_long(
+    r#"{ context: new Uint8Array(1025), length: 32 }"#,
+    "context must be at most 1024 bytes"
+)]
+#[case::context_far_too_long(
+    r#"{ context: new Uint8Array(8 * 1024 * 1024), length: 32 }"#,
+    "context must be at most 1024 bytes"
+)]
+#[case::epoch_is_negative(
+    r#"{ context: new Uint8Array(1), length: 32, rootEpoch: -1 }"#,
+    "rootEpoch must be an unsigned 32-bit integer"
+)]
+#[tokio::test]
+async fn derive_secret_rejects_bad_arguments(
+    mut client: TestClient,
+    #[case] args: &str,
+    #[case] message: &str,
+) {
+    let err = client
+        .execute_js(formatdoc! {r#"
+            async function main() {{
+                await Lit.Actions.deriveSecret({args});
+            }}
+        "#})
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(message), "{err}");
+    assert!(!client.received::<ExecutionResult>().success);
 }
 
 /// A malicious action must not reach an internal service by *literal IP* — the

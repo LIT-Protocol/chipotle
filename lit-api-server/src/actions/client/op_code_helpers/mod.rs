@@ -1,6 +1,7 @@
 use crate::utils::parse_with_hash::{ipfs_cid_to_u256, wallet_string_to_h160};
 use anyhow::Result;
 use tracing::instrument;
+pub mod derive_secret;
 pub mod encryption;
 pub mod private_keys;
 

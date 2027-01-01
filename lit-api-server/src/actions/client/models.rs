@@ -64,7 +64,8 @@ pub struct ExecutionState {
     #[serde(skip)]
     pub ops_count: u32,
     /// Number of key-returning ops (GetPrivateKey, GetLitActionPrivateKey,
-    /// GetLitActionPublicKey, GetLitActionWalletAddress) performed this session.
+    /// DeriveSecret, GetLitActionPublicKey, GetLitActionWalletAddress) performed
+    /// this session.
     /// Enforced against `Client::max_get_keys_count`.
     #[serde(skip)]
     pub get_keys_count: u32,
