@@ -20,7 +20,8 @@ impl Client {
         call_depth: u32,
     ) -> Result<ExecuteJsRequest> {
         // NOTE: Do not log `op` here — response variants (GetPrivateKeyResponse,
-        // GetLitActionPrivateKeyResponse, AesDecryptResponse) carry secret material.
+        // GetLitActionPrivateKeyResponse, DeriveSecretResponse, AesDecryptResponse)
+        // carry secret material.
         self.state.ops_count += 1;
         // Identity for CID-derived key material and PKP-wallet authorization:
         // the bundle checksum (`ipfs_id`).
@@ -33,6 +34,7 @@ impl Client {
             UnionResponse::AesDecrypt(_) => "AesDecrypt",
             UnionResponse::GetPrivateKey(_) => "GetPrivateKey",
             UnionResponse::GetLitActionPrivateKey(_) => "GetLitActionPrivateKey",
+            UnionResponse::DeriveSecret(_) => "DeriveSecret",
             UnionResponse::GetLitActionPublicKey(_) => "GetLitActionPublicKey",
             UnionResponse::GetLitActionWalletAddress(_) => "GetLitActionWalletAddress",
             UnionResponse::UpdateResourceUsage(_) => "UpdateResourceUsage",
@@ -130,6 +132,28 @@ impl Client {
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 GetLitActionPrivateKeyResponse { secret }.into()
             }
+            UnionResponse::DeriveSecret(DeriveSecretRequest {
+                context,
+                length,
+                root_epoch,
+                app_epoch,
+            }) => {
+                self.check_get_keys_limit()?;
+                // `key_id`, never a CID from the request: an action derives
+                // its own secrets and nobody else's.
+                let mut derived = op_code_helpers::derive_secret::derive_secret(
+                    &key_id, &context, length, root_epoch, app_epoch,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                DeriveSecretResponse {
+                    // Moved, not copied, so no second copy is left behind.
+                    secret: std::mem::take(&mut *derived.secret),
+                    root_epoch: derived.root_epoch,
+                    app_epoch: derived.app_epoch,
+                }
+                .into()
+            }
             UnionResponse::GetLitActionPublicKey(GetLitActionPublicKeyRequest { ipfs_id }) => {
                 self.check_get_keys_limit()?;
                 let public_key = op_code_helpers::private_keys::get_lit_action_public_key(&ipfs_id)
@@ -183,8 +207,8 @@ impl Client {
 
     /// Increments the key-op counter and bails if the per-session
     /// `max_get_keys_count` limit is exceeded. Called by every key-returning
-    /// handler (GetPrivateKey, GetLitActionPrivateKey, GetLitActionPublicKey,
-    /// GetLitActionWalletAddress).
+    /// handler (GetPrivateKey, GetLitActionPrivateKey, DeriveSecret,
+    /// GetLitActionPublicKey, GetLitActionWalletAddress).
     fn check_get_keys_limit(&mut self) -> Result<()> {
         self.state.get_keys_count += 1;
         if self.state.get_keys_count > self.max_get_keys_count {
@@ -275,6 +299,50 @@ mod tests {
         .await;
         assert!(cancel);
         assert_eq!(state.unbilled_seconds, 60);
+    }
+
+    /// `DeriveSecret` is a key-returning op. It counts against the limit
+    /// before anything is derived, its arguments are checked before dstack is
+    /// asked, and it derives for the client's own CID or not at all.
+    #[tokio::test]
+    async fn derive_secret_counts_against_the_key_limit_and_checks_its_arguments() {
+        let request = |length| {
+            UnionResponse::DeriveSecret(DeriveSecretRequest {
+                context: b"vault-wrap/v1".to_vec(),
+                length,
+                root_epoch: None,
+                app_epoch: None,
+            })
+        };
+        let mut client = ClientBuilder::default()
+            .ipfs_id("QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG".to_string())
+            .max_get_keys_count(2)
+            .build()
+            .unwrap();
+
+        // Bad lengths fail in validation, which needs no dstack, and count.
+        for (length, count) in [(15, 1), (65, 2)] {
+            let err = client.handle_op(request(length), 0).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("length must be between 16 and 64 bytes"),
+                "{err}"
+            );
+            assert_eq!(client.state.get_keys_count, count);
+        }
+        // Over the limit: refused as such, before validation or derivation.
+        let err = client.handle_op(request(15), 0).await.unwrap_err();
+        assert!(err.to_string().contains("key operations"), "{err}");
+
+        // No CID, no secret: the identity comes from the client, and nothing
+        // in the request can stand in for it.
+        let mut client = ClientBuilder::default().build().unwrap();
+        let err = client.handle_op(request(32), 0).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("needs the CID of the executing action"),
+            "{err}"
+        );
     }
 
     #[test]

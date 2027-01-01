@@ -71,6 +71,10 @@ A key derived from an action's CID. Only that exact code can use it, and a new v
 
 Other names: identity key, code-bound key, action-derived key.
 
+### Derived secret
+
+Secret bytes derived for an action's CID and a context the action chooses. Only that exact code can derive them, and they have no public key. An action gets them with `Lit.Actions.deriveSecret()`, on deployments whose key root supports it. No public deployment does yet.
+
 ### Group
 
 A list of PKPs and action CIDs in your account. A group answers "Can this action use this PKP?" A usage key's scopes answer "Can this caller use this group?" The group doesn't list keys. See [Groups](/architecture/groups).

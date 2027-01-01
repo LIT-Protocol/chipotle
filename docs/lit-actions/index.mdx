@@ -131,6 +131,7 @@ Inside an action, the `Lit.Actions` namespace exposes the SDK. The most used fun
 | `return value` (from `main`) | Return a value to the caller. Preferred over `setResponse`. |
 | `Lit.Actions.getPrivateKey({ pkpId })` | Retrieve a PKP private key for signing |
 | `Lit.Actions.getLitActionPrivateKey()` | Retrieve this action's own identity key (0x-prefixed secp256k1 hex) |
+| `Lit.Actions.deriveSecret({ context, length })` | Derive secret bytes bound to this action and `context`, with no public key. Not yet available on public deployments; see [Post-Quantum Encryption](/lit-actions/post-quantum-encryption#deriving-secrets-from-a-symmetric-root-derivesecret) |
 | `Lit.Actions.getLitActionPublicKey({ ipfsId })` | Public key of any action by CID. No permission needed. |
 | `Lit.Actions.getLitActionWalletAddress({ ipfsId })` | EVM address of any action by CID |
 | `Lit.Actions.Encrypt({ pkpId, message })` | Encrypt a string with a PKP-derived AES key |

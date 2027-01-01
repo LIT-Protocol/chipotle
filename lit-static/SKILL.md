@@ -191,6 +191,7 @@ Only `executeInGroups` / `execute_in_groups` supports `[0]` as a wildcard for al
 | `Lit.Actions.Encrypt` | `{ pkpId, message }` | Ciphertext string | Encrypt data with PKP-derived key |
 | `Lit.Actions.Decrypt` | `{ pkpId, ciphertext }` | Plaintext string | Decrypt data |
 | `Lit.Actions.getLitActionPrivateKey` | — | Private key string | Get the executing action's own private key |
+| `Lit.Actions.deriveSecret` | `{ context, length, rootEpoch?, appEpoch? }` | `{ secret, rootEpoch, appEpoch }` | Derive secret bytes bound to the executing action and `context`, with no public key. Fails where the deployment's key root does not support it |
 | `Lit.Actions.getLitActionPublicKey` | `{ ipfsId }` | Public key string | Get an action's public key |
 | `Lit.Actions.getLitActionWalletAddress` | `{ ipfsId }` | Address string | Get an action's wallet address |
 | `Lit.Actions.setResponse` | `{ response }` | void | Set the return value (non-strings are JSON-encoded) |

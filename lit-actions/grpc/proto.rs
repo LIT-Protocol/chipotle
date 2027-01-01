@@ -102,6 +102,28 @@ impl std::fmt::Debug for DebugExecutionRequest<'_> {
     }
 }
 
+/// Shortest secret `Lit.Actions.deriveSecret` returns, in bytes.
+pub const DERIVE_SECRET_MIN_LENGTH: u32 = 16;
+/// Longest secret `Lit.Actions.deriveSecret` returns, in bytes.
+pub const DERIVE_SECRET_MAX_LENGTH: u32 = 64;
+/// Longest `context` `Lit.Actions.deriveSecret` accepts, in bytes.
+pub const DERIVE_SECRET_MAX_CONTEXT_LENGTH: usize = 1024;
+
+// The derived secret never appears in `Debug` output, alone or inside an
+// `ExecuteJsRequest`: only its length does.
+impl std::fmt::Debug for execute_js_request::DeriveSecretResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeriveSecretResponse")
+            .field(
+                "secret",
+                &format_args!("<{} bytes redacted>", self.secret.len()),
+            )
+            .field("root_epoch", &self.root_epoch)
+            .field("app_epoch", &self.app_epoch)
+            .finish()
+    }
+}
+
 // Declare op request/response types
 // For example, decl_op!(Print) will declare PrintRequest and PrintResponse
 // as well as conversions to and from ExecuteJsRequest and ExecuteJsResponse
@@ -132,6 +154,7 @@ macro_rules! decl_op {
 
 decl_op!(AesDecrypt);
 decl_op!(AesEncrypt);
+decl_op!(DeriveSecret);
 decl_op!(GetPrivateKey);
 decl_op!(GetLitActionPrivateKey);
 decl_op!(GetLitActionPublicKey);
@@ -144,6 +167,24 @@ decl_op!(UpdateResourceUsage);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A derived secret must not reach a log through `{:?}`, whether the
+    /// response is formatted alone or inside the message that carries it.
+    #[test]
+    fn debug_never_shows_a_derived_secret() {
+        let response = DeriveSecretResponse {
+            secret: vec![0xab; 32],
+            root_epoch: 3,
+            app_epoch: 1,
+        };
+        let wrapped: ExecuteJsRequest = response.clone().into();
+        for debug in [format!("{response:?}"), format!("{wrapped:?}")] {
+            assert!(debug.contains("<32 bytes redacted>"), "{debug}");
+            assert!(debug.contains("root_epoch: 3"), "{debug}");
+            // 0xab is 171.
+            assert!(!debug.contains("171"), "{debug}");
+        }
+    }
 
     /// By default (without the `LIT_LOG_SENSITIVE_DATA` opt-in), the Debug
     /// rendering used for logging must never expose user-supplied secrets in

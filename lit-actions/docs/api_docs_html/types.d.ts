@@ -56,6 +56,29 @@ export declare namespace Lit {
      */
     function getLitActionPrivateKey(): Promise<string>;
     /**
+     * Derive a secret that only the currently executing Lit Action can derive,
+     * bound to its IPFS CID and to `context`. It has no public key.
+     * @name Lit.Actions.deriveSecret
+     * @function deriveSecret
+     * @param {Object} params
+     * @param {Uint8Array} params.context Domain-separation bytes, at most 1024
+     * @param {number} params.length Length of the secret in bytes, 16 to 64
+     * @param {number} [params.rootEpoch] Key root epoch to derive under; defaults to the current one
+     * @param {number} [params.appEpoch] App key epoch to derive under; defaults to the current one
+     * @returns {Promise<{secret: Uint8Array, rootEpoch: number, appEpoch: number}>} The secret and the epochs it was derived under
+     */
+    function deriveSecret({
+      context,
+      length,
+      rootEpoch,
+      appEpoch,
+    }: {
+      context: Uint8Array;
+      length: number;
+      rootEpoch?: number;
+      appEpoch?: number;
+    }): Promise<{ secret: Uint8Array; rootEpoch: number; appEpoch: number }>;
+    /**
      * Get the public key for a Lit Action by IPFS ID
      * @name Lit.Actions.getLitActionPublicKey
      * @function getLitActionPublicKey

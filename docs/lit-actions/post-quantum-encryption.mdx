@@ -221,6 +221,44 @@ Deleting the row permanently removes `wrappedSeed` from the live Postgres databa
 
 ---
 
+## Deriving secrets from a symmetric root (`deriveSecret`)
+
+<Note>
+  **Availability.** `deriveSecret` needs a dstack release that serves `GetSecret` and a key root of dstack key format v2. At the time of writing no public deployment has both, so every call fails as described below. This section describes the API so that actions can be designed for it.
+</Note>
+
+`Lit.Actions.deriveSecret()` gives an action a deterministic secret that does not descend from any elliptic-curve key:
+
+```javascript
+const { secret, rootEpoch, appEpoch } = await Lit.Actions.deriveSecret({
+  context: new TextEncoder().encode("my-app/vault-wrap/v1"),
+  length: 32,
+});
+```
+
+The TEE derives it with HKDF-SHA256 from a root that dstack serves only when its key hierarchy starts from a seed (dstack key format v2). The secret is bound to the executing action's CID, to the `context` bytes and to `length`. It has no public key, so the trap described above does not apply: nothing that is published lets an attacker recompute it later.
+
+<Warning>
+  `deriveSecret` fails closed. On a deployment whose key root still descends from EC keys it throws `deriveSecret is not available on this deployment` and derives nothing. Treat that error as "keep using the envelope design", never as a reason to fall back to `getLitActionPrivateKey()`.
+</Warning>
+
+What it changes for the design on this page:
+
+- **A wrap key without an EC root or a client-held secret.** Use the derived secret as the AES-256-GCM wrap key for the random X-Wing seed, tag the envelope with its own `wrapSource` (for example `"lit-derive-secret/v1"`), and store `rootEpoch` and `appEpoch` in it. A `rewrap` moves an existing `dstack-k256-pkp/v1` envelope over without touching stored ciphertexts.
+- **Or no envelope at all.** An action can use a 32-byte derived secret directly as its X-Wing seed. Then there is no row to lose, and also nothing to delete.
+
+Limits to design around:
+
+- **Scoped to the code, not to an account.** The secret depends on the action's CID, the `context`, the length and the key epochs, and on nothing else. Two accounts that run the same action with the same context get the same secret, and it does not change or disappear when the account that first used it is closed. That is deliberate: data encrypted under it stays reachable for as long as the same code can run. It also means an account is not a boundary. Put a tenant or owner identifier into `context` when secrets must differ per tenant, and have the action check who is asking.
+- **`context` is domain separation, not access control.** Any caller that can run the action can pass any context. Check who is asking before you use the secret.
+- **A new CID is a new secret.** Changing one byte of the action changes every secret it derives. Plan the migration: the old action re-wraps to the new one.
+- **No erasure.** A derived secret exists as long as the root does. Keep the envelope store when you need `delete`.
+- **Epochs.** By default the secret is derived under the key epochs the TEE booted with, and those change when a key rotation is followed by a restart. Store `rootEpoch` and `appEpoch` next to your ciphertext and pass them back to decrypt.
+- **Rotation windows.** While a key rotation rolls out, replicas can be at different epochs. Two calls without epochs may then return different secrets, and a call that pins a new epoch fails on a replica that has not restarted yet. Never treat an unpinned secret as stable, and retry a pinned call that reports an epoch newer than the current one.
+- **Scope of the claim.** The secret has no public parent. That says nothing about how the key management service provisions, replicates or backs up the root itself.
+
+It counts toward the per-execution key-operation limit. `length` is 16 to 64 bytes and `context` at most 1024 bytes.
+
 ## Upgrading signatures alongside Ethereum (`SLH-DSA` / `leanSPHINCS`)
 
 Lit Chipotle's on-chain authority (`AccountConfig`, `DstackApp`, and Safe multisig governance) lives on Base and interoperates directly with Ethereum wallets and contracts. Rather than inventing a proprietary post-quantum signature scheme that breaks EVM tooling, Lit will upgrade native signing, PKP accounts, and on-chain governance **in lockstep with Ethereum's post-quantum signature standard** — hash-based stateless signatures derived from NIST FIPS 205 **SLH-DSA (SPHINCS+)** (such as Ethereum's `leanSPHINCS` specification for user accounts and frame transactions).
@@ -252,7 +290,7 @@ async function main({ message }) {
 
 ## Operational checklist
 
-- **Never derive PQ decryption keys from `getLitActionPrivateKey()` or `getPrivateKey()`.** Always generate a fresh random seed inside the TEE (`crypto.getRandomValues`).
+- **Never derive PQ decryption keys from `getLitActionPrivateKey()` or `getPrivateKey()`.** Generate a fresh random seed inside the TEE (`crypto.getRandomValues`), or use [`deriveSecret`](#deriving-secrets-from-a-symmetric-root-derivesecret) where the deployment supports it.
 - **Keep `ALLOWED_STORE_ORIGINS` pinned in your action source** so the trusted store origin is baked into the immutable IPFS CID.
 - **Verify `keyBinding` against BOTH the action's CID address (from Lit) AND the expected Vault `pkpId`** before encrypting sensitive data, and encrypt strictly to the verified `payload.publicKey`.
 - **Enforce hybrid PQ TLS (`X25519MLKEM768`, Node 24+ / OpenSSL 3.5+) whenever transmitting `externalSecret` or `fetchSecret`** in `js_params`.

@@ -235,6 +235,10 @@ if (params.operation === "publicKey") {
 
 The client checks the challenge matches the one it sent, the manifest hash matches the manifest it derived the CID from, and the signature verifies under the identity key for that CID. Now it can HPKE-seal a secret to `encPub` knowing only this exact code can ever open it.
 
+<Note>
+  Everything derived from the identity key shares its exposure: the identity public key is public, so a future quantum computer that recovers the identity key recovers these keys too. For material that only ever needs to be secret, such as a wrap key or a KEM seed, use [`Lit.Actions.deriveSecret()`](/lit-actions/post-quantum-encryption#deriving-secrets-from-a-symmetric-root-derivesecret), which is bound to the same code identity but has no public key.
+</Note>
+
 ## Operational rules that fall out of the pattern
 
 - **Request the private key last.** Do every independent check (signatures, windows, policy) *before* calling `getLitActionPrivateKey`. A rejected request should never have touched key material.

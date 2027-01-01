@@ -20,6 +20,7 @@ message ExecuteJsRequest {
     GetLitActionPrivateKeyResponse get_lit_action_private_key = 13;
     GetLitActionPublicKeyResponse get_lit_action_public_key = 14;
     GetLitActionWalletAddressResponse get_lit_action_wallet_address = 15;
+    DeriveSecretResponse derive_secret = 16;
   }
 
   message ExecutionRequest {
@@ -71,6 +72,13 @@ message ExecuteJsRequest {
   message GetLitActionWalletAddressResponse {
     string wallet_address = 1;
   }
+
+  message DeriveSecretResponse {
+    bytes secret = 1;
+    // dstack key epochs the secret was derived under
+    uint32 root_epoch = 2;
+    uint32 app_epoch = 3;
+  }
 }
 
 message ExecuteJsResponse {
@@ -86,7 +94,7 @@ message ExecuteJsResponse {
     GetLitActionPrivateKeyRequest get_lit_action_private_key = 13;
     GetLitActionPublicKeyRequest get_lit_action_public_key = 14;
     GetLitActionWalletAddressRequest get_lit_action_wallet_address = 15;
-
+    DeriveSecretRequest derive_secret = 16;
   }
 
   message ExecutionResult {
@@ -131,5 +139,13 @@ message ExecuteJsResponse {
 
   message GetLitActionWalletAddressRequest {
     string ipfs_id = 1;
+  }
+
+  // The action's CID is not a field: the server takes it from the execution.
+  message DeriveSecretRequest {
+    bytes context = 1;
+    uint32 length = 2;             // bytes
+    optional uint32 root_epoch = 3;
+    optional uint32 app_epoch = 4;
   }
 }

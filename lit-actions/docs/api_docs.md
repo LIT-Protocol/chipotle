@@ -12,6 +12,7 @@
 *   [getPrivateKey][8]
     *   [Parameters][9]
 *   [getLitActionPrivateKey][10]
+*   [deriveSecret](#litactionsderivesecret)
 *   [getLitActionPublicKey][11]
     *   [Parameters][12]
 *   [getLitActionWalletAddress][13]
@@ -76,6 +77,21 @@ Returns **[Promise][24]<[string][23]>** The private key secret
 Get the private key for the currently executing Lit Action
 
 Returns **[Promise][24]<[string][23]>** The private key secret
+
+## Lit.Actions.deriveSecret
+
+Derive a secret that only the currently executing Lit Action can derive. The TEE binds it to this action's IPFS CID and to `context`, so another action, or this action with another context, gets an unrelated secret. It has no public key. `context` separates secrets and is not access control. Available only on deployments whose key root supports it; it fails otherwise. Counts toward the per-execution key-operation limit.
+
+### Parameters
+
+*   `params` **[Object][22]**&#x20;
+
+    *   `params.context` **Uint8Array** Domain-separation bytes, at most 1024. Encode structured values canonically.
+    *   `params.length` **number** Length of the secret in bytes, 16 to 64
+    *   `params.rootEpoch` **number?** Key root epoch to derive under; defaults to the current one
+    *   `params.appEpoch` **number?** App key epoch to derive under; defaults to the current one
+
+Returns **[Promise][24]<{secret: Uint8Array, rootEpoch: number, appEpoch: number}>** The secret and the epochs it was derived under
 
 ## Lit.Actions.getLitActionPublicKey
 

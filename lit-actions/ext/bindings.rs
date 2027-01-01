@@ -310,6 +310,62 @@ async fn op_get_lit_action_private_key(state: Rc<RefCell<OpState>>) -> Result<St
     )
 }
 
+/// Result of `op_derive_secret`: the secret as a `Uint8Array`, and the dstack
+/// key epochs it was derived under.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DerivedSecret {
+    secret: deno_core::ToJsBuffer,
+    root_epoch: u32,
+    app_epoch: u32,
+}
+
+/// Optional dstack key epochs for `op_derive_secret`; unset means current.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeriveSecretEpochs {
+    root_epoch: Option<u32>,
+    app_epoch: Option<u32>,
+}
+
+// Takes no CID: like `op_get_lit_action_private_key`, the server derives for
+// the action that is executing. No `ret` on `instrument`: the result is secret.
+#[instrument(skip_all)]
+#[op2(reentrant)]
+#[serde]
+async fn op_derive_secret(
+    state: Rc<RefCell<OpState>>,
+    #[buffer(copy)] context: Vec<u8>,
+    length: u32,
+    #[serde] epochs: DeriveSecretEpochs,
+) -> Result<DerivedSecret, JsErrorBox> {
+    if !(DERIVE_SECRET_MIN_LENGTH..=DERIVE_SECRET_MAX_LENGTH).contains(&length) {
+        return Err(JsErrorBox::range_error(format!(
+            "length must be between {DERIVE_SECRET_MIN_LENGTH} and {DERIVE_SECRET_MAX_LENGTH} bytes"
+        )));
+    }
+    if context.len() > DERIVE_SECRET_MAX_CONTEXT_LENGTH {
+        return Err(JsErrorBox::range_error(format!(
+            "context must be at most {DERIVE_SECRET_MAX_CONTEXT_LENGTH} bytes"
+        )));
+    }
+
+    remote_op_async!(op_derive_secret,
+        state,
+        DeriveSecretRequest {
+            context,
+            length,
+            root_epoch: epochs.root_epoch,
+            app_epoch: epochs.app_epoch,
+        },
+        UnionRequest::DeriveSecret(resp) => Ok(DerivedSecret {
+            secret: resp.secret.into(),
+            root_epoch: resp.root_epoch,
+            app_epoch: resp.app_epoch,
+        })
+    )
+}
+
 #[instrument(skip_all, ret)]
 #[op2(reentrant)]
 #[string]
@@ -789,6 +845,7 @@ extension!(
     ops = [
         op_aes_decrypt,
         op_aes_encrypt,
+        op_derive_secret,
         op_get_lit_action_private_key,
         op_get_lit_action_public_key,
         op_get_lit_action_wallet_address,
